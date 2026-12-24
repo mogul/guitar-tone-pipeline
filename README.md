@@ -8,12 +8,12 @@ The full, step-by-step instructions are in [`RUNBOOK.md`](RUNBOOK.md) at the rep
 
 | Path | What it is |
 | --- | --- |
-| `guitar_pipeline.py` | Python 3 standard-library helper (version 0.27.0). Commands: `lookup`, `search`, `add`, `split`, `sections`, `backing`, `rehearsal`, `deploy`, `desktop`, `youtube`, `practice` and `section`. |
+| `guitar_pipeline.py` | Python 3 standard-library helper (version 0.28.0). Commands: `lookup`, `search`, `add`, `split`, `sections` (local table, shared Google Sheet map, or StemDeck read-back), `backing`, `rehearsal`, `deploy`, `desktop`, `youtube`, `practice`, `section` and `sync`. |
 | `pistomp_backup.py` | Backs up the Pi-Stomp's custom boards, user files and banks over HTTP, with no SSH needed. |
 | `RUNBOOK.md` | The complete runbook: what to install, per-song steps, the one-command YouTube import, Pi-Stomp setup and update, the Rehearsal Backing board, mod-host patching, the MOD Desktop practice stage, backup and restore, and limits. |
 | `stem-cycler.lv2/` | Source for the Stem Cycler LV2 plugin used by the Rehearsal Backing board. |
 | `mod-host-cv-fix/` | Patches, build scripts and installer for the Pi-Stomp mod-host CPU monitor and CV mapping fixes. |
-| `test_*.py` | Host tests for the helper stages (`test_youtube.py`, `test_rehearsal.py`) and live Pi-Stomp checks. |
+| `test_*.py` | Host tests for the helper stages (`test_sections.py`, `test_youtube.py`, `test_rehearsal.py`) and live Pi-Stomp checks. |
 | `songs/<Artist - Title>/` | Per-song configuration and tone notes. |
 
 ## Song configuration and notes
@@ -39,6 +39,7 @@ Audio stems, exported backing tracks, Tone3000 `.nam` captures, Pi-Stomp backups
   - Pi-Stomp v3 running MOD-UI on port 80 and the MOD file manager on port 8081
   - MOD Desktop 0.14.4 on Windows, web GUI at `http://127.0.0.1:18181`
   - ToneAdapt community pages and Tone3000 public capture pages (no account needed)
+  - Optional shared Google Sheet section corpus read with a service-account key (standard library only; no Google packages needed)
   - `yt-dlp` with a signed-in Firefox profile for the `youtube` command
   - Podman or Docker only for building the Stem Cycler or mod-host packages
 
@@ -73,6 +74,7 @@ test_modhost_cv.py
 test_pistomp_endpoints.py
 test_rehearsal.py
 test_rehearsal_live.py
+test_sections.py
 test_youtube.py
 songs/
   Green Day - When I Come Around/

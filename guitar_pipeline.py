@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Look up a song's rig on ToneAdapt, search Tone3000 captures, add a song folder,
-and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.27.0.
+and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.28.0.
 
 Stdlib only so it runs with the Python already on the Windows PC. No account is
 used: ToneAdapt community pages and Tone3000's public capture endpoints answer
@@ -14,8 +14,11 @@ Commands:
                                               Create the song folder and download models.
   split "<Artist - Title>" [--audio FILE | --url URL | --job ID] [--cancel]
                                               Submit or resume a StemDeck split job.
-  sections "<Artist - Title>" [--table sections.txt]
-                                              Map a measure table onto StemDeck bar boundaries.
+  sections "<Artist - Title>" [--table sections.txt | --from-sheet | --from-stemdeck]
+                                              Map a measure table or Sheet map onto StemDeck
+                                              bar boundaries, or read sections back.
+  sync                                        Read the Sheet Cover and sync new songs and
+                                              changed section maps with no arguments.
   backing "<Artist - Title>" [--omit STEM ...] [--format flac|mp3]
                                               Export a no-guitar backing track.
   deploy "<Artist - Title>" [--nam FILE] [--backing FILE]
@@ -1017,7 +1020,92 @@ def cmd_split(args):
     print("StemDeck job %s done: %s (%.3f s)" % (job_id, job.get("title") or "", float(job.get("duration") or 0)))
 
 
-def _parse_section_table(text):
+_NAME_HEADERS = (
+    "name", "section", "part", "label", "section name", "song section",
+)
+_MEASURE_HEADERS = (
+    "measures", "measure", "bars", "bar", "bar count", "measure count",
+    "count", "# measures", "#measures", "# bars", "#bars",
+)
+_TOTAL_LABELS = ("total", "totals", "sum")
+
+
+def _name_header_index(keys):
+    for i, key in enumerate(keys):
+        if key in _NAME_HEADERS or key.startswith("section name"):
+            return i
+    return None
+
+
+def _measure_header_index(keys):
+    for i, key in enumerate(keys):
+        if key in _MEASURE_HEADERS or "measure" in key:
+            return i
+    return None
+
+
+def _parse_section_rows(rows, require_header=False, source="sections table"):
+    rows = [list(row) for row in rows]
+    header_at = None
+    name_idx = None
+    measure_idx = None
+    for idx, cells in enumerate(rows):
+        keys = [str(c if c is not None else "").strip().lower() for c in cells]
+        ni = _name_header_index(keys)
+        mi = _measure_header_index(keys)
+        if ni is not None and mi is not None and ni != mi:
+            header_at, name_idx, measure_idx = idx, ni, mi
+            break
+    headerless = header_at is None
+    if headerless:
+        if require_header:
+            raise PipelineError("%s needs a header row with Section and Bars columns" % source)
+        name_idx, measure_idx = 0, 1
+        data_rows = list(enumerate(rows, 1))
+    else:
+        data_rows = [(i + 1, row) for i, row in enumerate(rows) if i > header_at]
+    parsed = []
+    seen = {}
+    for lineno, cells in data_rows:
+        if not any(str(c if c is not None else "").strip() for c in cells):
+            continue
+        low = [str(c if c is not None else "").strip().lower() for c in cells]
+        if low and all((not c) or re.fullmatch(r":?-{2,}:?", c) for c in low):
+            continue
+        if name_idx >= len(cells) or measure_idx >= len(cells):
+            if headerless:
+                continue
+            name = ""
+            mtext = ""
+        else:
+            name = str(cells[name_idx] if cells[name_idx] is not None else "").strip()
+            mtext = str(cells[measure_idx] if cells[measure_idx] is not None else "").strip()
+        if headerless and (not name or not mtext):
+            # A title line before a headerless table has no integer measure.
+            if not parsed:
+                continue
+        if not name or not mtext:
+            continue
+        label_key = re.sub(r"[^a-z0-9]", "", name.lower())
+        if label_key in _TOTAL_LABELS:
+            continue
+        if not re.fullmatch(r"\d+", mtext):
+            raise PipelineError("%s line %d measures %r is not an integer" % (source, lineno, mtext))
+        measures = int(mtext)
+        if measures <= 0:
+            raise PipelineError("%s line %d measures must be positive" % (source, lineno))
+        key = name.casefold()
+        if key in seen:
+            raise PipelineError("%s has duplicate section name %r at rows %d and %d" % (
+                source, name, seen[key], lineno))
+        seen[key] = lineno
+        parsed.append((name, measures))
+    if not parsed:
+        raise PipelineError("%s has no Name and integer measures rows" % source)
+    return parsed
+
+
+def _parse_section_table(text, require_header=False):
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
         raise PipelineError("sections table is empty")
@@ -1030,9 +1118,7 @@ def _parse_section_table(text):
         delim = ","
     else:
         raise PipelineError("sections table needs tab, comma or pipe columns")
-    rows = []
-    name_idx = None
-    measure_idx = None
+    table_rows = []
     for lineno, raw in enumerate(lines, 1):
         line = raw
         if delim == "|":
@@ -1045,35 +1131,8 @@ def _parse_section_table(text):
             cells = [c.strip() for c in next(csv.reader([line], delimiter=delim))]
         except Exception as e:
             raise PipelineError("sections table line %d cannot be parsed: %s" % (lineno, e))
-        if not any(cells):
-            continue
-        low = [c.strip().lower() for c in cells]
-        if low and all((not c) or re.fullmatch(r":?-{2,}:?", c) for c in low):
-            continue
-        hdr_name = next((i for i, c in enumerate(low) if c in ("name", "section", "part", "label") or c.startswith("section name")), None)
-        hdr_measure = next((i for i, c in enumerate(low) if c in ("measures", "measure", "bars", "bar", "bar count", "measure count", "count", "# measures", "#measures") or "measure" in c), None)
-        if hdr_name is not None and hdr_measure is not None:
-            name_idx, measure_idx = hdr_name, hdr_measure
-            continue
-        if name_idx is None or measure_idx is None:
-            name_idx, measure_idx = 0, 1
-            if len(cells) >= 2 and not re.fullmatch(r"\d+", cells[1].strip()):
-                continue
-        if measure_idx >= len(cells):
-            raise PipelineError("sections table line %d has no measures column" % lineno)
-        name = cells[name_idx].strip() if name_idx < len(cells) else ""
-        mtext = cells[measure_idx].strip()
-        if not name:
-            raise PipelineError("sections table line %d has an empty name" % lineno)
-        if not re.fullmatch(r"\d+", mtext):
-            raise PipelineError("sections table line %d measures %r is not an integer" % (lineno, mtext))
-        measures = int(mtext)
-        if measures <= 0:
-            raise PipelineError("sections table line %d measures must be positive" % lineno)
-        rows.append((name, measures))
-    if not rows:
-        raise PipelineError("sections table has no Name and integer measures rows")
-    return rows
+        table_rows.append(cells)
+    return _parse_section_rows(table_rows, require_header=require_header)
 
 
 def _bar_grid(beats_doc, duration):
@@ -1083,7 +1142,8 @@ def _bar_grid(beats_doc, duration):
         raise PipelineError("StemDeck beat grid has no beats")
     if not isinstance(marks, list) or not marks:
         raise PipelineError("StemDeck beat grid has no bar marks")
-    clean_marks = []
+    by_beat = {}
+    collapsed = 0
     for mark in marks:
         try:
             start = int(mark["beat"])
@@ -1092,8 +1152,11 @@ def _bar_grid(beats_doc, duration):
             raise PipelineError("StemDeck bar mark is malformed: %r" % (mark,))
         if start < 0 or start >= len(beats) or meter < 1:
             raise PipelineError("StemDeck bar mark is out of range: %r" % (mark,))
-        clean_marks.append((start, meter))
-    clean_marks.sort()
+        if start in by_beat:
+            collapsed += 1
+        # StemDeck's barLengthAt keeps the last mark at a shared beat.
+        by_beat[start] = meter
+    clean_marks = sorted(by_beat.items())
     bar_starts = []
     for i, (start, meter) in enumerate(clean_marks):
         end = clean_marks[i + 1][0] if i + 1 < len(clean_marks) else len(beats)
@@ -1125,6 +1188,7 @@ def _bar_grid(beats_doc, duration):
         "full_bars": len(bar_starts) - (1 if partial else 0),
         "grid_bars": len(bar_starts),
         "duration": dur,
+        "collapsed_marks": collapsed,
         "regions": [{"beat": s, "beats_per_bar": m} for s, m in clean_marks],
     }
 
@@ -1181,12 +1245,421 @@ def _sections_match(a, b):
     return True
 
 
+DEFAULT_SHEET_CONFIG = os.path.join(os.path.expanduser("~"), "Music", "GuitarPipeline", "sheet.json")
+SHEETS_API_BASE = "https://sheets.googleapis.com/v4"
+GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token"
+SHEETS_READ_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
+SHEETS_WRITE_SCOPE = "https://www.googleapis.com/auth/spreadsheets"
+
+_COVER_ALIASES = {
+    "artist": ("artist",),
+    "song": ("song", "title"),
+    "documented_bpm": ("documented bpm", "bpm", "documented tempo"),
+    "method_app_link": ("method app link", "method app", "method link", "method app url"),
+    "source_link": ("source link", "source", "source url", "youtube link", "audio link"),
+    "song_map_tab": ("song map tab", "map tab", "song tab"),
+    "stemdeck_job": ("stemdeck job", "job", "job id"),
+    "notes": ("notes", "note"),
+}
+
+
+def _spreadsheet_id(value):
+    value = (value or "").strip()
+    if not value:
+        raise PipelineError("Google Sheet spreadsheet id or URL is empty")
+    m = re.search(r"/spreadsheets/d/([A-Za-z0-9_-]+)", value)
+    return m.group(1) if m else value
+
+
+def _load_sheet_config(config_path=None, sheet=None, key=None):
+    path = config_path or os.environ.get("GUITAR_PIPELINE_SHEET_CONFIG") or DEFAULT_SHEET_CONFIG
+    data = {}
+    if path and os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as e:
+            raise PipelineError("cannot read Sheet config %s: %s" % (path, e))
+        if not isinstance(data, dict):
+            raise PipelineError("Sheet config %s is not a JSON object" % path)
+    elif config_path:
+        raise PipelineError("Sheet config not found: %s" % path)
+    spreadsheet = sheet or data.get("spreadsheet") or data.get("spreadsheet_id") or data.get("sheet")
+    if not spreadsheet:
+        raise PipelineError("No Google Sheet configured: set spreadsheet in %s or pass --sheet" % path)
+    key_file = key or data.get("key_file") or data.get("service_account_key") or data.get("credentials")
+    if not key_file:
+        raise PipelineError("No service-account key configured: set key_file in %s or pass --sheet-key" % path)
+    key_file = os.path.abspath(os.path.expanduser(key_file))
+    if not os.path.isfile(key_file):
+        raise PipelineError("Service-account key file not found: %s" % key_file)
+    return {
+        "config_path": path,
+        "spreadsheet_id": _spreadsheet_id(spreadsheet),
+        "cover_tab": data.get("cover_tab") or data.get("cover") or "Cover",
+        "key_file": key_file,
+    }
+
+
+def _b64url(data):
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _pem_to_der(pem):
+    text = (pem or "").strip()
+    m = re.search(r"-----BEGIN ([A-Z ]+)-----(.*?)-----END \1-----", text, re.S)
+    if not m:
+        raise PipelineError("service-account key is not a PEM private key")
+    try:
+        return m.group(1), base64.b64decode(re.sub(r"\s+", "", m.group(2)))
+    except Exception:
+        raise PipelineError("service-account private key could not be decoded")
+
+
+def _der_tlv(buf, idx):
+    if idx + 2 > len(buf):
+        raise PipelineError("service-account private key is malformed")
+    tag = buf[idx]
+    idx += 1
+    length = buf[idx]
+    idx += 1
+    if length & 0x80:
+        count = length & 0x7F
+        length = int.from_bytes(buf[idx:idx + count], "big")
+        idx += count
+    if idx + length > len(buf):
+        raise PipelineError("service-account private key is malformed")
+    return tag, buf[idx:idx + length], idx + length
+
+
+def _rsa_key_numbers(pem):
+    label, der = _pem_to_der(pem)
+    if label == "PRIVATE KEY":
+        tag, seq, _ = _der_tlv(der, 0)
+        if tag != 0x30:
+            raise PipelineError("service-account private key is malformed")
+        children = []
+        idx = 0
+        while idx < len(seq):
+            t, value, idx = _der_tlv(seq, idx)
+            children.append((t, value))
+        octets = [value for t, value in children if t == 0x04]
+        if not octets:
+            raise PipelineError("service-account private key is malformed")
+        tag, rsa_seq, _ = _der_tlv(octets[0], 0)
+        if tag != 0x30:
+            raise PipelineError("service-account private key is not RSA")
+    elif label == "RSA PRIVATE KEY":
+        tag, rsa_seq, _ = _der_tlv(der, 0)
+        if tag != 0x30:
+            raise PipelineError("service-account private key is not RSA")
+    else:
+        raise PipelineError("service-account private key type %s is not supported" % label)
+    ints = []
+    idx = 0
+    while idx < len(rsa_seq):
+        t, value, idx = _der_tlv(rsa_seq, idx)
+        if t != 0x02:
+            break
+        ints.append(int.from_bytes(value, "big"))
+    if len(ints) < 3:
+        raise PipelineError("service-account private key is not an RSA private key")
+    return ints[1], ints[2], ints[3] if len(ints) > 3 else None
+
+
+def _rsa_sign_sha256(pem, message):
+    n, _e, d = _rsa_key_numbers(pem)
+    if d is None:
+        raise PipelineError("service-account private key is not an RSA private key")
+    key_size = (n.bit_length() + 7) // 8
+    digest_info = bytes.fromhex("3031300d060960864801650304020105000420") + hashlib.sha256(message).digest()
+    padding = b"\xff" * (key_size - len(digest_info) - 3)
+    encoded = b"\x00\x01" + padding + b"\x00" + digest_info
+    value = pow(int.from_bytes(encoded, "big"), d, n)
+    return value.to_bytes(key_size, "big")
+
+
+def _service_account_token(key_doc, scope, opener, token_uri=GOOGLE_TOKEN_URI, now=None):
+    email = key_doc.get("client_email")
+    pem = key_doc.get("private_key")
+    if not email or not pem:
+        raise PipelineError("service-account key JSON needs client_email and private_key")
+    issued = int(now if now is not None else time.time())
+    header = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode("utf-8"))
+    claims = _b64url(json.dumps({
+        "iss": email, "scope": scope, "aud": token_uri,
+        "iat": issued, "exp": issued + 3600,
+    }, separators=(",", ":")).encode("utf-8"))
+    signing_input = (header + "." + claims).encode("ascii")
+    signature = _rsa_sign_sha256(pem, signing_input)
+    assertion = header + "." + claims + "." + _b64url(signature)
+    body = urllib.parse.urlencode({
+        "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        "assertion": assertion,
+    }).encode("utf-8")
+    status, _headers, raw = _request(
+        opener, "POST", token_uri, data=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"}, timeout=30)
+    if status != 200:
+        raise PipelineError("Google token request failed: HTTP %s" % status)
+    try:
+        data = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        raise PipelineError("Google token response was not JSON")
+    token = data.get("access_token")
+    if not token:
+        raise PipelineError("Google token response had no access_token")
+    expires = int(data.get("expires_in") or 3600)
+    return token, issued + expires
+
+
+class SheetsClient:
+    def __init__(self, config, opener=None, api_base=None, token_uri=None, scope=None):
+        self.spreadsheet_id = config["spreadsheet_id"]
+        self.key_file = config["key_file"]
+        self.opener = opener or _opener()
+        self.api_base = (api_base or SHEETS_API_BASE).rstrip("/")
+        self.token_uri = token_uri or GOOGLE_TOKEN_URI
+        self.scope = scope or SHEETS_WRITE_SCOPE
+        self._token = None
+        self._token_expiry = 0.0
+        self._key_doc = None
+
+    def _key(self):
+        if self._key_doc is None:
+            try:
+                with open(self.key_file, "r", encoding="utf-8") as fh:
+                    self._key_doc = json.load(fh)
+            except (OSError, ValueError) as e:
+                raise PipelineError("cannot read service-account key file: %s" % e)
+        return self._key_doc
+
+    def access_token(self):
+        now = time.time()
+        if self._token and now < self._token_expiry - 60:
+            return self._token
+        token, expiry = _service_account_token(self._key(), self.scope, self.opener, self.token_uri)
+        self._token = token
+        self._token_expiry = expiry
+        return token
+
+    def _api(self, method, path, body=None, params=None):
+        url = self.api_base + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        headers = {"Authorization": "Bearer " + self.access_token(), "Accept": "application/json"}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        status, _headers, raw = _request(self.opener, method, url, data=data, headers=headers, timeout=60)
+        text = raw.decode("utf-8", "replace")
+        if status == 403:
+            raise PipelineError("Google Sheet access denied (HTTP 403); share the Sheet with the service account")
+        if status == 404:
+            raise PipelineError("Google Sheet resource not found (HTTP 404)")
+        if status not in (200, 201):
+            raise PipelineError("Google Sheets API %s failed: HTTP %s" % (method, status))
+        try:
+            return json.loads(text) if text.strip() else {}
+        except ValueError:
+            raise PipelineError("Google Sheets API returned non-JSON")
+
+    def tab_titles(self):
+        quoted = urllib.parse.quote(self.spreadsheet_id, safe="")
+        data = self._api("GET", "/spreadsheets/%s" % quoted,
+                         params={"fields": "sheets.properties.title"})
+        return [s.get("properties", {}).get("title") for s in data.get("sheets", [])
+                if s.get("properties", {}).get("title")]
+
+    def get_values(self, a1_range, render="FORMATTED_VALUE"):
+        quoted = urllib.parse.quote(self.spreadsheet_id, safe="")
+        path = "/spreadsheets/%s/values/%s" % (quoted, urllib.parse.quote(a1_range, safe=""))
+        try:
+            data = self._api("GET", path, params={"valueRenderOption": render})
+        except PipelineError as e:
+            raise PipelineError("cannot read Sheet range %s: %s" % (a1_range, e))
+        return data.get("values") or []
+
+    def batch_get(self, ranges, render="FORMATTED_VALUE"):
+        quoted = urllib.parse.quote(self.spreadsheet_id, safe="")
+        params = [("ranges", r) for r in ranges] + [("valueRenderOption", render)]
+        data = self._api("GET", "/spreadsheets/%s/values:batchGet" % quoted, params=params)
+        out = {}
+        for item in data.get("valueRanges", []):
+            out[item.get("range")] = item.get("values") or []
+        return out
+
+    def append_values(self, a1_range, values):
+        quoted = urllib.parse.quote(self.spreadsheet_id, safe="")
+        path = "/spreadsheets/%s/values/%s:append" % (quoted, urllib.parse.quote(a1_range, safe=""))
+        return self._api("POST", path, body={"values": values},
+                         params={"valueInputOption": "USER_ENTERED", "insertDataOption": "INSERT_ROWS"})
+
+    def update_values(self, a1_range, values):
+        quoted = urllib.parse.quote(self.spreadsheet_id, safe="")
+        path = "/spreadsheets/%s/values/%s" % (quoted, urllib.parse.quote(a1_range, safe=""))
+        return self._api("PUT", path, body={"values": values},
+                         params={"valueInputOption": "USER_ENTERED"})
+
+    def add_sheet(self, title):
+        quoted = urllib.parse.quote(self.spreadsheet_id, safe="")
+        return self._api("POST", "/spreadsheets/%s:batchUpdate" % quoted,
+                         body={"requests": [{"addSheet": {"properties": {"title": title}}}]})
+
+
+def _quote_tab(tab):
+    return "'%s'" % str(tab).replace("'", "''")
+
+
+def _col_letter(index):
+    letters = ""
+    n = index + 1
+    while n:
+        n, rem = divmod(n - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def _header_key(value):
+    return re.sub(r"\s+", " ", str(value if value is not None else "").strip().lower())
+
+
+def _hyperlink_url(formula):
+    if not isinstance(formula, str):
+        return None
+    text = formula.strip()
+    if text.startswith("="):
+        text = text[1:].strip()
+    m = re.match(r'HYPERLINK\s*\(\s*"((?:[^"]|"")*)"', text, re.I)
+    if m:
+        return m.group(1).replace('""', '"')
+    return None
+
+
+def _cell_value(row, index):
+    if index is None or index >= len(row) or row[index] is None:
+        return ""
+    return str(row[index]).strip()
+
+
+def _find_header(rows, required):
+    for idx, row in enumerate(rows):
+        keys = {_header_key(c): j for j, c in enumerate(row)}
+        if all(name in keys for name in required):
+            return idx, keys
+    return None, None
+
+
+def _cover_rows(client, cover_tab):
+    titles = client.tab_titles()
+    if cover_tab not in titles:
+        raise PipelineError("Sheet tab %r not found; tabs: %s" % (cover_tab, ", ".join(titles)))
+    rng = "%s!A1:Z1000" % _quote_tab(cover_tab)
+    formatted = client.get_values(rng, "FORMATTED_VALUE")
+    try:
+        formulas = client.get_values(rng, "FORMULA")
+    except PipelineError:
+        formulas = []
+    header_at, keys = _find_header(formatted, ("artist", "song"))
+    if header_at is None:
+        header_at, keys = _find_header(formatted, ("artist", "title"))
+    if header_at is None:
+        raise PipelineError("Sheet tab %r needs Artist and Song header columns" % cover_tab)
+    cols = {}
+    for field, aliases in _COVER_ALIASES.items():
+        cols[field] = next((keys[a] for a in aliases if a in keys), None)
+    out = []
+    for idx in range(header_at + 1, len(formatted)):
+        row = formatted[idx]
+        if not any(str(c if c is not None else "").strip() for c in row):
+            continue
+        artist = _cell_value(row, cols.get("artist"))
+        song = _cell_value(row, cols.get("song"))
+        if not artist and not song:
+            continue
+        entry = {
+            "artist": artist,
+            "song": song,
+            "title": "%s - %s" % (artist, song) if artist and song else (artist or song),
+            "documented_bpm": _cell_value(row, cols.get("documented_bpm")),
+            "method_app_link": _cell_value(row, cols.get("method_app_link")),
+            "source_link": _cell_value(row, cols.get("source_link")),
+            "song_map_tab": _cell_value(row, cols.get("song_map_tab")),
+            "stemdeck_job": _cell_value(row, cols.get("stemdeck_job")),
+            "notes": _cell_value(row, cols.get("notes")),
+            "sheet_row": idx + 1,
+        }
+        frow = formulas[idx] if idx < len(formulas) else []
+        for field in ("method_app_link", "source_link"):
+            col = cols.get(field)
+            if col is not None and col < len(frow):
+                url = _hyperlink_url(frow[col])
+                if url:
+                    entry[field] = url
+        out.append(entry)
+    return out
+
+
+def _resolve_cover_row(rows, song_spec):
+    spec = str(song_spec or "").strip()
+    if not spec:
+        raise PipelineError("song name is required to resolve a Cover row")
+    target = spec.casefold()
+    matches = [r for r in rows if r.get("title", "").strip().casefold() == target]
+    if not matches and " - " in spec:
+        artist, song = spec.split(" - ", 1)
+        a, s = artist.strip().casefold(), song.strip().casefold()
+        matches = [r for r in rows
+                   if r.get("artist", "").strip().casefold() == a
+                   and r.get("song", "").strip().casefold() == s]
+    if not matches:
+        candidates = "; ".join("row %d: %s" % (r.get("sheet_row", 0), r.get("title", "")) for r in rows)
+        raise PipelineError("No cover row found for %r%s" % (spec, "; rows: " + candidates if candidates else ""))
+    if len(matches) > 1:
+        candidates = "; ".join("row %d: %s" % (r.get("sheet_row", 0), r.get("title", "")) for r in matches)
+        raise PipelineError("Several cover rows match %r: %s" % (spec, candidates))
+    return matches[0]
+
+
+def _read_map_tab_rows(client, tab, titles=None):
+    titles = titles if titles is not None else client.tab_titles()
+    if tab not in titles:
+        raise PipelineError("Sheet tab %r not found; tabs: %s" % (tab, ", ".join(titles)))
+    rng = "%s!A1:Z1000" % _quote_tab(tab)
+    values = client.get_values(rng, "FORMATTED_VALUE")
+    return _parse_section_rows(values, require_header=True, source="Sheet tab %r" % tab)
+
+
+def _section_rows_sha256(rows):
+    payload = json.dumps([[name, count] for name, count in rows], ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _cover_sha256(row):
+    payload = json.dumps({k: row.get(k, "") for k in (
+        "artist", "song", "documented_bpm", "method_app_link", "source_link",
+        "song_map_tab", "stemdeck_job", "notes")}, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _cover_meta(row):
+    return {k: row.get(k, "") for k in (
+        "artist", "song", "documented_bpm", "method_app_link", "source_link",
+        "song_map_tab", "stemdeck_job", "notes")}
+
+
 def _patch_sections(stemdeck, job_id, sections):
     url = "%s/api/jobs/%s/sections" % (stemdeck, urllib.parse.quote(job_id, safe=""))
     return _json_request(_opener(), "PATCH", url, payload={"sections": sections}, timeout=60)
 
 
 def cmd_sections(args):
+    if getattr(args, "from_sheet", False) and getattr(args, "from_stemdeck", False):
+        raise PipelineError("use either --from-sheet or --from-stemdeck, not both")
+    if getattr(args, "from_stemdeck", False):
+        _sections_from_stemdeck(args)
+        return
     song_dir = _song_dir(args)
     state = _load_state(song_dir)
     stemdeck = _stemdeck_base(args)
@@ -1194,14 +1667,37 @@ def cmd_sections(args):
     job_id = getattr(args, "job", None) or state.get("job_id")
     if not job_id:
         raise PipelineError("no job id in practice.json; run split first or pass --job <id>")
-    table_arg = getattr(args, "table", None) or "sections.txt"
-    table_path = table_arg if os.path.isabs(table_arg) else os.path.join(song_dir, table_arg)
-    if not os.path.isfile(table_path):
-        raise PipelineError("sections table not found: %s" % table_path)
-    with open(table_path, "r", encoding="utf-8-sig") as fh:
-        table_text = fh.read()
-    table_sha = hashlib.sha256(table_text.encode("utf-8")).hexdigest()
-    rows = _parse_section_table(table_text)
+    sheet_meta = None
+    cover = None
+    if getattr(args, "from_sheet", False):
+        config = _load_sheet_config(
+            getattr(args, "sheet_config", None), getattr(args, "sheet", None), getattr(args, "sheet_key", None))
+        client = SheetsClient(config)
+        cover = _resolve_cover_row(_cover_rows(client, config["cover_tab"]), getattr(args, "song", ""))
+        tab = (cover.get("song_map_tab") or "").strip()
+        if not tab:
+            raise PipelineError("Cover row for %r has no Song map tab" % cover["title"])
+        rows = _read_map_tab_rows(client, tab)
+        table_label = "Sheet tab %r" % tab
+        table_sha = _section_rows_sha256(rows)
+        table_path = None
+        sheet_meta = {
+            "spreadsheet": config["spreadsheet_id"],
+            "cover_tab": config["cover_tab"],
+            "tab": tab,
+            "cover": _cover_meta(cover),
+            "rows_sha256": table_sha,
+        }
+    else:
+        table_arg = getattr(args, "table", None) or "sections.txt"
+        table_path = table_arg if os.path.isabs(table_arg) else os.path.join(song_dir, table_arg)
+        if not os.path.isfile(table_path):
+            raise PipelineError("sections table not found: %s" % table_path)
+        with open(table_path, "r", encoding="utf-8-sig") as fh:
+            table_text = fh.read()
+        table_sha = hashlib.sha256(table_text.encode("utf-8")).hexdigest()
+        rows = _parse_section_table(table_text)
+        table_label = table_path
 
     job = _get_job(stemdeck, job_id)
     if job.get("status") != "done":
@@ -1214,8 +1710,15 @@ def cmd_sections(args):
     total = sum(count for _, count in rows)
     preview = _section_boundaries_preview(rows, grid)
     print("Section table: %s (%d sections, %d measures, sha256 %s)" % (
-        table_path, len(rows), total, table_sha))
+        table_label, len(rows), total, table_sha))
+    if sheet_meta:
+        print("Cover row: %s (row %d); documented bpm %s; StemDeck bpm %s; map tab %r" % (
+            cover["title"], cover.get("sheet_row", 0), cover.get("documented_bpm") or "(blank)",
+            job.get("bpm") if job.get("bpm") is not None else "(unknown)", sheet_meta["tab"]))
     print("Grid: " + _grid_summary(grid))
+    if grid.get("collapsed_marks"):
+        print("Grid duplicate bar marks collapsed: %d (kept the later mark at each shared beat)"
+              % grid["collapsed_marks"])
     if total == grid["grid_bars"]:
         if grid["partial_beats"]:
             recon = "matched: table counts the final partial bar as bar %d" % grid["grid_bars"]
@@ -1284,7 +1787,10 @@ def cmd_sections(args):
 
     sections_doc = {
         "job_id": job_id,
-        "table": os.path.relpath(table_path, song_dir).replace(os.sep, "/") if os.path.abspath(table_path).startswith(os.path.abspath(song_dir) + os.sep) else table_path,
+        "source": "sheet" if sheet_meta else "table",
+        "table": ("Sheet tab %r" % sheet_meta["tab"]) if sheet_meta else (
+            os.path.relpath(table_path, song_dir).replace(os.sep, "/")
+            if os.path.abspath(table_path).startswith(os.path.abspath(song_dir) + os.sep) else table_path),
         "table_sha256": table_sha,
         "measures": total,
         "grid": {
@@ -1301,6 +1807,8 @@ def cmd_sections(args):
         "sections": sections,
         "updated_utc": _utc_now(),
     }
+    if sheet_meta:
+        sections_doc["sheet"] = sheet_meta
     with open(os.path.join(song_dir, "sections.json"), "w", encoding="utf-8", newline="\n") as fh:
         json.dump(sections_doc, fh, indent=2, ensure_ascii=False)
         fh.write("\n")
@@ -1320,7 +1828,424 @@ def cmd_sections(args):
         ],
         "updated_utc": _utc_now(),
     }
+    if sheet_meta:
+        state["sections"]["source"] = "sheet"
+        state["sections"]["sheet_tab"] = sheet_meta["tab"]
+        state["sections"]["rows_sha256"] = table_sha
+        state["sheet"] = {
+            "spreadsheet": sheet_meta["spreadsheet"],
+            "cover_tab": sheet_meta["cover_tab"],
+            "map_tab": sheet_meta["tab"],
+            "rows_sha256": table_sha,
+            "cover_sha256": _cover_sha256(cover),
+            "documented_bpm": cover.get("documented_bpm", ""),
+            "method_app_link": cover.get("method_app_link", ""),
+            "source_link": cover.get("source_link", ""),
+            "cover_row": cover.get("sheet_row"),
+        }
+        state["cover"] = _cover_meta(cover)
     _save_state(song_dir, state)
+
+
+def _sections_from_stemdeck(args):
+    song_dir = _song_dir(args)
+    state = _load_state(song_dir)
+    stemdeck = _stemdeck_base(args)
+    dry = bool(getattr(args, "dry_run", False))
+    allow_auto = bool(getattr(args, "allow_auto", False))
+    exact = bool(getattr(args, "exact", False))
+    job_id = getattr(args, "job", None) or state.get("job_id")
+    if not job_id:
+        raise PipelineError("no job id in practice.json; run split first or pass --job <id>")
+    job = _get_job(stemdeck, job_id)
+    if job.get("status") != "done":
+        raise PipelineError("StemDeck job %s is %s; read-back needs a done job" % (job_id, job.get("status")))
+    source = job.get("sections_source")
+    if source != "manual" and not allow_auto:
+        raise PipelineError(
+            "StemDeck job %s sections_source is %r; save the reviewed ribbon as manual or pass --allow-auto"
+            % (job_id, source))
+    raw_sections = job.get("sections")
+    if not isinstance(raw_sections, list) or not raw_sections:
+        raise PipelineError("StemDeck job %s has no sections to read back" % job_id)
+    beats_doc = _json_request(
+        _opener(), "GET", "%s/api/jobs/%s/beats" % (stemdeck, urllib.parse.quote(job_id, safe="")),
+        timeout=30,
+    )
+    grid = _bar_grid(beats_doc, job.get("duration"))
+    duration = float(grid["duration"])
+    bar_times = [float(grid["beats"][idx]) for idx in grid["bar_starts"]]
+    seen = {}
+    validated = []
+    previous_end = None
+    for idx, sec in enumerate(raw_sections):
+        if not isinstance(sec, dict):
+            raise PipelineError("StemDeck section %d is malformed" % (idx + 1))
+        name = str(sec.get("name") or "").strip()
+        if not name:
+            raise PipelineError("StemDeck section %d has an empty name" % (idx + 1))
+        key = name.casefold()
+        if key in seen:
+            raise PipelineError("StemDeck sections have duplicate name %r at %d and %d" % (
+                name, seen[key], idx + 1))
+        seen[key] = idx + 1
+        try:
+            start = float(sec.get("start"))
+            end = float(sec.get("end"))
+        except (TypeError, ValueError):
+            raise PipelineError("StemDeck section %r has non-numeric times" % name)
+        if not (math.isfinite(start) and math.isfinite(end)):
+            raise PipelineError("StemDeck section %r has non-finite times" % name)
+        if start < 0 or end <= start or end > duration + 0.001:
+            raise PipelineError("StemDeck section %r has an invalid range (%.3f to %.3f s; track %.3f s)" % (
+                name, start, end, duration))
+        if previous_end is not None and start < previous_end - 0.001:
+            raise PipelineError("StemDeck section %r overlaps the previous section" % name)
+        previous_end = end
+        validated.append((name, start, end, sec))
+
+    shifts = []
+    out_sections = []
+    bars_list = []
+    if exact:
+        for idx, (name, start, end, sec) in enumerate(validated):
+            bars = sum(1 for t in bar_times if start <= t < end)
+            if idx == len(validated) - 1 and end >= duration:
+                bars = sum(1 for t in bar_times if t >= start)
+            if bars <= 0:
+                raise PipelineError("section %r covers no bar starts; adjust the StemDeck range" % name)
+            bars_list.append(bars)
+            out_sections.append({
+                "id": sec.get("id") or ("sec-%02d" % (idx + 1)),
+                "name": name,
+                "start": round(start, 3),
+                "end": round(end, 3),
+                "color": sec.get("color") or KIND_COLORS[_infer_section_kind(name)],
+                "kind": sec.get("kind") or _infer_section_kind(name),
+                "locked": bool(sec.get("locked", True)),
+            })
+    else:
+        boundary_times = [0.0]
+        boundary_indices = [0]
+        for idx in range(1, len(validated)):
+            name, start, _end, _sec = validated[idx]
+            best = min(range(len(bar_times)), key=lambda k: abs(bar_times[k] - start))
+            snapped = round(bar_times[best], 3)
+            shifts.append((name, start, snapped, snapped - start))
+            boundary_times.append(snapped)
+            boundary_indices.append(best)
+        boundary_times.append(round(duration, 3))
+        boundary_indices.append(len(bar_times))
+        for idx, (name, start, end, sec) in enumerate(validated):
+            bars = boundary_indices[idx + 1] - boundary_indices[idx]
+            if bars <= 0:
+                raise PipelineError("section %r snaps to zero bars; adjust its boundary in StemDeck" % name)
+            bars_list.append(bars)
+            out_sections.append({
+                "id": sec.get("id") or ("sec-%02d" % (idx + 1)),
+                "name": name,
+                "start": round(boundary_times[idx], 3),
+                "end": round(boundary_times[idx + 1], 3),
+                "color": sec.get("color") or KIND_COLORS[_infer_section_kind(name)],
+                "kind": sec.get("kind") or _infer_section_kind(name),
+                "locked": bool(sec.get("locked", True)),
+            })
+
+    cover = dict(state.get("cover") or {})
+    song_arg = getattr(args, "song", "")
+    if " - " in song_arg:
+        artist, title = song_arg.split(" - ", 1)
+    else:
+        artist, title = "", song_arg
+    documented = cover.get("documented_bpm") or job.get("bpm") or beats_doc.get("bpm") or ""
+    source_link = cover.get("source_link") or state.get("source_url") or ""
+    method_link = cover.get("method_app_link") or ""
+    map_tab = cover.get("song_map_tab") or getattr(args, "song", "")
+    cover_values = {
+        "artist": artist,
+        "song": title,
+        "documented_bpm": str(documented),
+        "method_app_link": method_link,
+        "source_link": source_link,
+        "song_map_tab": map_tab,
+        "stemdeck_job": job_id,
+    }
+    print("Read-back from StemDeck job %s (%s)" % (job_id, "exact seconds" if exact else "snapped to bar starts"))
+    for name, original, snapped, shift in shifts:
+        print("  snap %s: %.3f s -> %.3f s (shift %+.3f s)" % (name, original, snapped, shift))
+    print("Section\tBars")
+    for (name, _start, _end, _sec), bars in zip(validated, bars_list):
+        print("%s\t%d" % (name, bars))
+    print("Cover row values (tab-separated):")
+    print("\t".join(["Artist", "Song", "Documented bpm", "Method app link", "Source link",
+                     "Song map tab", "StemDeck job"]))
+    print("\t".join([cover_values["artist"], cover_values["song"], cover_values["documented_bpm"],
+                     cover_values["method_app_link"], cover_values["source_link"],
+                     cover_values["song_map_tab"], cover_values["stemdeck_job"]]))
+
+    if dry:
+        print("dry-run: would write sections.json from StemDeck read-back")
+        if getattr(args, "to_sheet", False):
+            print("dry-run: would write map tab %r and Cover row to the Sheet" % map_tab)
+        return
+
+    grid_doc = {
+        "bars": grid["grid_bars"],
+        "full_bars": grid["full_bars"],
+        "partial_beats": grid["partial_beats"],
+        "partial_meter": grid["partial_meter"],
+        "pickup_beats": grid["pickup_beats"],
+        "duration": grid["duration"],
+        "regions": grid["regions"],
+    }
+    sections_doc = {
+        "source": "stemdeck",
+        "job_id": job_id,
+        "snap": not exact,
+        "grid": grid_doc,
+        "sections": out_sections,
+        "updated_utc": _utc_now(),
+    }
+    sections_path = os.path.join(song_dir, "sections.json")
+    unchanged = False
+    if os.path.isfile(sections_path):
+        try:
+            with open(sections_path, "r", encoding="utf-8") as fh:
+                existing = json.load(fh)
+            unchanged = (
+                isinstance(existing, dict) and existing.get("source") == "stemdeck"
+                and existing.get("job_id") == job_id and existing.get("snap", True) == (not exact)
+                and existing.get("grid") == grid_doc and existing.get("sections") == out_sections)
+        except (OSError, ValueError):
+            unchanged = False
+    if unchanged:
+        print("sections.json already matches; no rewrite.")
+    else:
+        with open(sections_path, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(sections_doc, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+        print("Wrote sections.json (%d sections from StemDeck)" % len(out_sections))
+    state["sections"] = {
+        "job_id": job_id,
+        "source": "stemdeck",
+        "sections_source": source or "manual",
+        "sections_file": "sections.json",
+        "sections": len(out_sections),
+        "snap": not exact,
+        "grid_bars": grid["grid_bars"],
+        "updated_utc": _utc_now(),
+    }
+    state["cover"] = {k: v for k, v in cover_values.items()}
+    if source_link:
+        state["source_url"] = source_link
+    _save_state(song_dir, state)
+
+    if getattr(args, "to_sheet", False):
+        config = _load_sheet_config(
+            getattr(args, "sheet_config", None), getattr(args, "sheet", None), getattr(args, "sheet_key", None))
+        client = SheetsClient(config)
+        _write_readback_to_sheet(client, config["cover_tab"], cover_values,
+                                 [[name, str(bars)] for (name, _s, _e, _sec), bars in zip(validated, bars_list)])
+
+
+def _write_readback_to_sheet(client, cover_tab, cover_values, row_pairs):
+    tab_title = cover_values.get("song_map_tab") or "%s - %s" % (
+        cover_values.get("artist", ""), cover_values.get("song", ""))
+    tab_title = tab_title.strip()
+    if not tab_title:
+        raise PipelineError("read-back needs a map tab title")
+    titles = client.tab_titles()
+    if tab_title in titles:
+        rng = "%s!A1:Z1000" % _quote_tab(tab_title)
+        existing = client.get_values(rng, "FORMATTED_VALUE")
+        header_at = None
+        sec_col = bar_col = None
+        for idx, row in enumerate(existing):
+            keys = [_header_key(c) for c in row]
+            ni = _name_header_index(keys)
+            mi = _measure_header_index(keys)
+            if ni is not None and mi is not None and ni != mi:
+                header_at, sec_col, bar_col = idx, ni, mi
+                break
+        if header_at is not None:
+            for row in existing[header_at + 1:]:
+                name = _cell_value(row, sec_col)
+                bars = _cell_value(row, bar_col)
+                if name or bars:
+                    raise PipelineError(
+                        "map tab %r already has Section/Bars content; not overwriting" % tab_title)
+            start_row = header_at + 2
+            end_row = start_row + len(row_pairs) - 1
+            sec_range = "%s!%s%d:%s%d" % (
+                _quote_tab(tab_title), _col_letter(sec_col), start_row, _col_letter(sec_col), end_row)
+            bar_range = "%s!%s%d:%s%d" % (
+                _quote_tab(tab_title), _col_letter(bar_col), start_row, _col_letter(bar_col), end_row)
+            client.update_values(sec_range, [[name] for name, _bars in row_pairs])
+            client.update_values(bar_range, [[bars] for _name, bars in row_pairs])
+        elif any(str(c if c is not None else "").strip() for row in existing for c in row):
+            raise PipelineError(
+                "map tab %r has content but no Section/Bars header; not overwriting" % tab_title)
+        else:
+            client.update_values("%s!A1" % _quote_tab(tab_title),
+                                 [["Section", "Bars"]] + [[n, str(b)] for n, b in row_pairs])
+    else:
+        client.add_sheet(tab_title)
+        client.update_values("%s!A1" % _quote_tab(tab_title),
+                             [["Section", "Bars"]] + [[n, str(b)] for n, b in row_pairs])
+
+    cover_values_rows = client.get_values("%s!A1:Z1000" % _quote_tab(cover_tab), "FORMATTED_VALUE")
+    header_at, keys = _find_header(cover_values_rows, ("artist", "song"))
+    if header_at is None:
+        header_at, keys = _find_header(cover_values_rows, ("artist", "title"))
+    if header_at is None:
+        raise PipelineError("Sheet tab %r needs Artist and Song header columns" % cover_tab)
+    cols = {}
+    for field, aliases in _COVER_ALIASES.items():
+        cols[field] = next((keys[a] for a in aliases if a in keys), None)
+    artist = cover_values.get("artist", "")
+    song = cover_values.get("song", "")
+    match_index = None
+    for idx in range(header_at + 1, len(cover_values_rows)):
+        row = cover_values_rows[idx]
+        if (_cell_value(row, cols.get("artist")).casefold() == artist.casefold()
+                and _cell_value(row, cols.get("song")).casefold() == song.casefold()):
+            match_index = idx
+            break
+    map_col = cols.get("song_map_tab")
+    if map_col is None:
+        raise PipelineError("Cover tab needs a Song map tab header")
+    if match_index is None:
+        width = max([c for c in cols.values() if c is not None] + [map_col]) + 1
+        new_row = [""] * width
+        values_by_field = {
+            "artist": artist, "song": song,
+            "documented_bpm": cover_values.get("documented_bpm", ""),
+            "method_app_link": cover_values.get("method_app_link", ""),
+            "source_link": cover_values.get("source_link", ""),
+            "song_map_tab": tab_title,
+            "stemdeck_job": cover_values.get("stemdeck_job", ""),
+            "notes": cover_values.get("notes", ""),
+        }
+        for field, value in values_by_field.items():
+            col = cols.get(field)
+            if col is not None:
+                new_row[col] = value
+        client.append_values("%s!A1" % _quote_tab(cover_tab), [new_row])
+    else:
+        row = cover_values_rows[match_index]
+        if not _cell_value(row, map_col):
+            cell = "%s!%s%d" % (_quote_tab(cover_tab), _col_letter(map_col), match_index + 1)
+            client.update_values(cell, [[tab_title]])
+
+
+def cmd_sync(args):
+    dry = bool(getattr(args, "dry_run", False))
+    songs_dir = getattr(args, "songs_dir", None) or DEFAULT_SONGS_DIR
+    config = _load_sheet_config(
+        getattr(args, "sheet_config", None), getattr(args, "sheet", None), getattr(args, "sheet_key", None))
+    client = SheetsClient(config)
+    titles = client.tab_titles()
+    cover_rows = _cover_rows(client, config["cover_tab"])
+    if not cover_rows:
+        print("Sheet has no songs in the Cover tab.")
+        return
+    imported = updated = skipped = 0
+    failures = []
+    for row in cover_rows:
+        song_title = row.get("title") or ""
+        if not song_title.strip():
+            continue
+        song_dir = os.path.join(songs_dir, clean_name(song_title))
+        state = _load_state(song_dir) if os.path.isdir(song_dir) else {}
+        sheet_state = state.get("sheet_sync") if isinstance(state.get("sheet_sync"), dict) else {}
+        cover_hash = _cover_sha256(row)
+        tab = (row.get("song_map_tab") or "").strip()
+        map_hash = None
+        map_rows = None
+        map_error = None
+        if tab:
+            try:
+                map_rows = _read_map_tab_rows(client, tab, titles)
+                map_hash = _section_rows_sha256(map_rows)
+            except PipelineError as e:
+                map_error = str(e)
+        recorded_job = state.get("job_id") or ""
+        cover_job = (row.get("stemdeck_job") or "").strip()
+        if not recorded_job and cover_job:
+            if not dry:
+                os.makedirs(song_dir, exist_ok=True)
+                if not state:
+                    state = _load_state(song_dir)
+                state["job_id"] = cover_job
+                _save_state(song_dir, state)
+            recorded_job = cover_job
+        is_new = not recorded_job or not os.path.isdir(song_dir)
+        map_changed = bool(map_hash) and sheet_state.get("map_sha256") != map_hash
+        cover_changed = sheet_state.get("cover_sha256") != cover_hash
+        try:
+            if is_new:
+                source = (row.get("source_link") or "").strip()
+                if not source:
+                    raise PipelineError("new song has no Source link")
+                if dry:
+                    print("sync: would import %s from %s" % (song_title, source))
+                    if map_rows:
+                        print("sync: would PATCH sections from map tab %r" % tab)
+                    continue
+                print("sync: importing %s from %s" % (song_title, source))
+                yt_args = argparse.Namespace(
+                    url=source, song=song_title, browser=getattr(args, "browser", DEFAULT_FIREFOX_PROFILE),
+                    cookies=getattr(args, "cookies", None), table=None, job=cover_job or None,
+                    omit=[], format="flac", nam=None, backing=None,
+                    pistomp=getattr(args, "pistomp", PISTOMP_URL),
+                    backups_dir=getattr(args, "backups_dir", DEFAULT_BACKUPS_DIR),
+                    skip_sections=not bool(tab), stemdeck=_stemdeck_base(args),
+                    songs_dir=songs_dir, timeout=getattr(args, "timeout", 7200),
+                    poll=getattr(args, "poll", 2.0), dry_run=False, from_sheet=True,
+                    sheet=getattr(args, "sheet", None), sheet_key=getattr(args, "sheet_key", None),
+                    sheet_config=getattr(args, "sheet_config", None),
+                )
+                cmd_youtube(yt_args)
+                state = _load_state(song_dir) if os.path.isdir(song_dir) else {}
+                state["sheet_sync"] = {
+                    "cover_sha256": cover_hash, "map_sha256": map_hash,
+                    "sheet_tab": tab, "updated_utc": _utc_now(),
+                }
+                if os.path.isdir(song_dir):
+                    _save_state(song_dir, state)
+                imported += 1
+                continue
+            if map_error:
+                raise PipelineError(map_error)
+            if map_changed or (cover_changed and map_rows is not None):
+                if dry:
+                    print("sync: would update sections for %s from map tab %r" % (song_title, tab))
+                    continue
+                print("sync: updating sections for %s from map tab %r" % (song_title, tab))
+                sec_args = argparse.Namespace(
+                    song=song_title, songs_dir=songs_dir, table="sections.txt", job=recorded_job or None,
+                    stemdeck=_stemdeck_base(args), dry_run=False, from_sheet=True, from_stemdeck=False,
+                    sheet=getattr(args, "sheet", None), sheet_key=getattr(args, "sheet_key", None),
+                    sheet_config=getattr(args, "sheet_config", None),
+                )
+                cmd_sections(sec_args)
+                state = _load_state(song_dir)
+                state["sheet_sync"] = {
+                    "cover_sha256": cover_hash, "map_sha256": map_hash,
+                    "sheet_tab": tab, "updated_utc": _utc_now(),
+                }
+                _save_state(song_dir, state)
+                updated += 1
+            else:
+                print("sync: up to date: %s" % song_title)
+                skipped += 1
+        except PipelineError as e:
+            failures.append("%s: %s" % (song_title, e))
+            print("sync: failed %s: %s" % (song_title, e))
+    print("Sync summary: %d imported, %d sections updated, %d up to date, %d failed" % (
+        imported, updated, skipped, len(failures)))
+    if failures:
+        raise PipelineError("sync failed for %d song(s): %s" % (len(failures), "; ".join(failures)))
 
 
 def _mixdown_url(stemdeck, job_id, fmt, stems):
@@ -4782,9 +5707,14 @@ def _run_practice_stages(args, sections_optional_missing=False):
     table_arg = getattr(args, "table", None) or "sections.txt"
     sections_args = argparse.Namespace(**vars(common))
     sections_args.table = table_arg
+    sections_args.from_sheet = bool(getattr(args, "from_sheet", False))
+    sections_args.from_stemdeck = False
+    sections_args.sheet = getattr(args, "sheet", None)
+    sections_args.sheet_key = getattr(args, "sheet_key", None)
+    sections_args.sheet_config = getattr(args, "sheet_config", None)
     if getattr(args, "skip_sections", False):
         print("Skipping sections stage (--skip-sections).")
-    elif sections_optional_missing and not getattr(args, "table_explicit", False):
+    elif sections_optional_missing and not getattr(args, "table_explicit", False) and not sections_args.from_sheet:
         song_dir = _song_dir(args)
         table_path = table_arg if os.path.isabs(table_arg) else os.path.join(song_dir, table_arg)
         if not os.path.isfile(table_path):
@@ -4815,11 +5745,26 @@ def cmd_practice(args):
 def cmd_youtube(args):
     url = (getattr(args, "url", None) or "").strip()
     song = (getattr(args, "song", None) or "").strip()
-    if not re.match(r"^https?://", url, re.I):
-        raise PipelineError(
-            "youtube needs a URL as the first argument, for example https://www.youtube.com/watch?v=...")
-    if not song:
-        raise PipelineError('youtube needs an "Artist - Song" string as the second argument')
+    from_sheet = bool(getattr(args, "from_sheet", False))
+    cover = None
+    if from_sheet:
+        if not song and url:
+            song, url = url, ""
+        if not song:
+            raise PipelineError('youtube --from-sheet needs an "Artist - Title" argument')
+        config = _load_sheet_config(
+            getattr(args, "sheet_config", None), getattr(args, "sheet", None), getattr(args, "sheet_key", None))
+        client = SheetsClient(config)
+        cover = _resolve_cover_row(_cover_rows(client, config["cover_tab"]), song)
+        url = (cover.get("source_link") or "").strip()
+        if not url:
+            raise PipelineError("Cover row for %r has no Source link" % song)
+    else:
+        if not re.match(r"^https?://", url, re.I):
+            raise PipelineError(
+                "youtube needs a URL as the first argument, for example https://www.youtube.com/watch?v=...")
+        if not song:
+            raise PipelineError('youtube needs an "Artist - Song" string as the second argument')
     dry = bool(getattr(args, "dry_run", False))
     songs_dir = getattr(args, "songs_dir", None) or DEFAULT_SONGS_DIR
     song_dir = song if os.path.isabs(song) else os.path.join(songs_dir, clean_name(song))
@@ -4872,6 +5817,21 @@ def cmd_youtube(args):
         os.makedirs(os.path.join(song_dir, "tone", "alternates"), exist_ok=True)
         os.makedirs(os.path.join(song_dir, "stems"), exist_ok=True)
         print("Created song folder: %s" % song_dir)
+    if not dry:
+        state = _load_state(song_dir)
+        state["source_url"] = url
+        if cover is not None:
+            state["cover"] = _cover_meta(cover)
+            state["sheet"] = {
+                "spreadsheet": config["spreadsheet_id"],
+                "cover_tab": config["cover_tab"],
+                "map_tab": cover.get("song_map_tab") or "",
+                "documented_bpm": cover.get("documented_bpm", ""),
+                "method_app_link": cover.get("method_app_link", ""),
+                "source_link": cover.get("source_link", ""),
+                "cover_row": cover.get("sheet_row"),
+            }
+        _save_state(song_dir, state)
     practice_args = argparse.Namespace(
         song=song,
         songs_dir=songs_dir,
@@ -4891,6 +5851,10 @@ def cmd_youtube(args):
         backing=getattr(args, "backing", None),
         pistomp=getattr(args, "pistomp", None),
         backups_dir=getattr(args, "backups_dir", None),
+        from_sheet=from_sheet,
+        sheet=getattr(args, "sheet", None),
+        sheet_key=getattr(args, "sheet_key", None),
+        sheet_config=getattr(args, "sheet_config", None),
     )
     _run_practice_stages(practice_args, sections_optional_missing=True)
 
@@ -4933,6 +5897,14 @@ def main(argv=None):
     q = sub.add_parser("sections", help="Map sections.txt measures onto StemDeck bar boundaries")
     q.add_argument("song")
     q.add_argument("--table", default="sections.txt")
+    q.add_argument("--from-sheet", action="store_true", help="Resolve the song's Cover row and read its map tab from Google Sheets")
+    q.add_argument("--from-stemdeck", action="store_true", help="Read reviewed sections back from StemDeck and print Sheet rows")
+    q.add_argument("--sheet", help="Spreadsheet id or URL (default: from sheet.json)")
+    q.add_argument("--sheet-key", help="Service-account key file (default: from sheet.json)")
+    q.add_argument("--sheet-config", help="Path to sheet.json (default: C:\\Users\\<you>\\Music\\GuitarPipeline\\sheet.json)")
+    q.add_argument("--to-sheet", action="store_true", help="With --from-stemdeck, write blank map and Cover cells to the Sheet")
+    q.add_argument("--exact", action="store_true", help="With --from-stemdeck, keep StemDeck seconds instead of snapping edges to bar starts")
+    q.add_argument("--allow-auto", action="store_true", help="With --from-stemdeck, accept automatic sections without manual review")
     q.add_argument("--job")
     q.add_argument("--stemdeck", default=STEMDECK_URL)
     q.add_argument("--songs-dir", default=songs_default)
@@ -5018,8 +5990,12 @@ def main(argv=None):
     q.add_argument("--dry-run", action="store_true")
 
     q = sub.add_parser("youtube", help="Refresh cookies, import a YouTube URL and run the song workflow")
-    q.add_argument("url", help="YouTube URL to import in StemDeck")
-    q.add_argument("song", help='"Artist - Song" song name')
+    q.add_argument("url", nargs="?", help="YouTube URL to import in StemDeck, or the song name with --from-sheet")
+    q.add_argument("song", nargs="?", help='"Artist - Song" song name')
+    q.add_argument("--from-sheet", action="store_true", help="Take the Source link and Cover values from Google Sheets")
+    q.add_argument("--sheet", help="Spreadsheet id or URL (default: from sheet.json)")
+    q.add_argument("--sheet-key", help="Service-account key file (default: from sheet.json)")
+    q.add_argument("--sheet-config", help="Path to sheet.json")
     q.add_argument("--browser", default=DEFAULT_FIREFOX_PROFILE,
                    help='Browser profile for yt-dlp --cookies-from-browser (default: "firefox:Bret Mogilefsky")')
     q.add_argument("--cookies", help="Cookies file path (default: StemDeck cookies_file or C:\\StemDeck\\data\\cookies.txt)")
@@ -5032,6 +6008,21 @@ def main(argv=None):
     q.add_argument("--pistomp", default=PISTOMP_URL)
     q.add_argument("--backups-dir", default=backups_default)
     q.add_argument("--skip-sections", action="store_true")
+    q.add_argument("--stemdeck", default=STEMDECK_URL)
+    q.add_argument("--songs-dir", default=songs_default)
+    q.add_argument("--timeout", type=int, default=7200)
+    q.add_argument("--poll", type=float, default=2.0)
+    q.add_argument("--dry-run", action="store_true")
+
+    q = sub.add_parser("sync", help="Read the Cover tab and import new songs or update changed section maps")
+    q.add_argument("--sheet", help="Spreadsheet id or URL (default: from sheet.json)")
+    q.add_argument("--sheet-key", help="Service-account key file (default: from sheet.json)")
+    q.add_argument("--sheet-config", help="Path to sheet.json")
+    q.add_argument("--browser", default=DEFAULT_FIREFOX_PROFILE,
+                   help='Browser profile for yt-dlp --cookies-from-browser (default: "firefox:Bret Mogilefsky")')
+    q.add_argument("--cookies", help="Cookies file path for a new-song import")
+    q.add_argument("--pistomp", default=PISTOMP_URL)
+    q.add_argument("--backups-dir", default=backups_default)
     q.add_argument("--stemdeck", default=STEMDECK_URL)
     q.add_argument("--songs-dir", default=songs_default)
     q.add_argument("--timeout", type=int, default=7200)
@@ -5067,6 +6058,8 @@ def main(argv=None):
             cmd_practice(args)
         elif args.cmd == "youtube":
             cmd_youtube(args)
+        elif args.cmd == "sync":
+            cmd_sync(args)
     except PipelineError as e:
         print("Error: %s" % e, file=sys.stderr)
         raise SystemExit(1)
