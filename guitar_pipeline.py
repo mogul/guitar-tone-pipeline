@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Look up a song's rig on ToneAdapt, search Tone3000 captures, add a song folder,
-and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.24.0.
+and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.25.0.
 
 Stdlib only so it runs with the Python already on the Windows PC. No account is
 used: ToneAdapt community pages and Tone3000's public capture endpoints answer
@@ -20,6 +20,9 @@ Commands:
                                               Export a no-guitar backing track.
   deploy "<Artist - Title>" [--nam FILE] [--backing FILE]
                                               Upload files and create or update the Pi-Stomp snapshot.
+  section "<Artist - Title>" <A> [<B>] [--sections sections.json]
+                                              Jump to section A, or A/B loop from A through B,
+                                              using Audio File Plus seek/loop_start/loop_end.
   desktop "<Artist - Title>" [--nam FILE] [--backing FILE] [--bundle-source PATH]
                                               Stage the song's NAM model and backing and copy the
                                               Practice Backing board for MOD Desktop.
@@ -34,8 +37,10 @@ import copy
 import csv
 import hashlib
 import html
+import http.client
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -336,6 +341,7 @@ NAM_URI = "http://github.com/mikeoliphant/neural-amp-modeler-lv2"
 NAM_MODEL_PARAM = NAM_URI + "#model"
 AUDIOFILE_INSTANCE = "/graph/audiofile"
 AUDIOFILE_URI = "http://kxstudio.sf.net/carla/plugins/audiofile"
+AUDIOFILE_PLUS_URI = "urn:danmigdev:audiofile-plus"
 AUDIOFILE_PATH_PARAM = "http://kxstudio.sf.net/carla/file/audio"
 USER_FILES = "/home/pistomp/data/user-files"
 NAM_FOLDER = "NAM Models"
@@ -384,8 +390,8 @@ def _request(opener, method, url, data=None, headers=None, timeout=60):
             return resp.status, resp.headers, resp.read()
     except urllib.error.HTTPError as e:
         return e.code, e.headers, e.read()
-    except urllib.error.URLError as e:
-        raise PipelineError("cannot reach %s: %s" % (url, e.reason))
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+        raise PipelineError("cannot reach %s: %s" % (url, getattr(e, "reason", e)))
 
 
 def _json_request(opener, method, url, payload=None, timeout=60, ok=(200, 201)):
@@ -1122,7 +1128,14 @@ def cmd_backing(args):
 
 class _WebSocket:
     def __init__(self, host, port=80):
-        self.sock = socket.create_connection((host, port), timeout=8)
+        # Windows mDNS lookups make each connection wait seconds; resolve once to IPv4
+        # while keeping the host name in the HTTP Host header.
+        connect_host = host
+        try:
+            connect_host = socket.gethostbyname(host)
+        except OSError:
+            pass
+        self.sock = socket.create_connection((connect_host, port), timeout=8)
         key = base64.b64encode(os.urandom(16)).decode("ascii")
         host_header = host if port == 80 else "%s:%d" % (host, port)
         req = (
@@ -1141,6 +1154,9 @@ class _WebSocket:
         if b"101" not in head.split(b"\r\n", 1)[0]:
             raise PipelineError("MOD-UI websocket handshake failed: %r" % head[:200])
         self.buf = rest
+        # Long Audio File loads can leave the observer quiet past the handshake
+        # timeout; the daemon thread should wait for close instead of dying.
+        self.sock.settimeout(None)
         self.messages = []
         self.stop = False
         self._send_lock = threading.Lock()
@@ -1547,31 +1563,30 @@ def _materialize_snapshot(base, bundle, song_title, nam_target, audio_target, ba
         observer = _WebSocket(base.split("://", 1)[1])
         time.sleep(0.6)
         midi_learn = _modui_learn_footswitch_d(base, observer, opener)
-        # MOD-UI param_set refuses LV2 designated ports such as Enabled. Sending
-        # :bypass 1 makes the host set Enabled to 0 and record bypassed True; do it
-        # before giving the player a file so deploy cannot burst audio, and so a
-        # snapshot recall sees a bypass change.
-        _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/:bypass", 1)
-        _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/volume", 100)
-        _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/host_sync", 0)
+        # Learn sends the loopback CC, which can flip Enabled; clear bypass first so
+        # the host's designated port state and the final snapshot agree (Enabled 0
+        # with bypassed True). Audio File Plus only updates its live outputs while
+        # it processes, so keep volume at 0 during the load instead of bypassing it.
+        _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/:bypass", 0)
+        for sym, value in (("volume", 0), ("host_sync", 0), ("loop_mode", 1),
+                           ("seek", 0), ("loop_start", 0), ("loop_end", 100),
+                           ("keep_loop_on_track", 0), ("quad_channels", 0)):
+            _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/" + sym, value)
         _modui_param_set(sender, observer, NAM_INSTANCE + "/input_level", base_levels["input_level"])
         _modui_param_set(sender, observer, NAM_INSTANCE + "/output_level", base_levels["output_level"])
         nam_echo = _modui_patch_set(sender, observer, NAM_INSTANCE, NAM_MODEL_PARAM, nam_target)
-        audio_start = len(observer.messages)
         audio_echo = _modui_patch_set(sender, observer, AUDIOFILE_INSTANCE, AUDIOFILE_PATH_PARAM, audio_target)
         outputs = {}
-        deadline = time.time() + 4
-        while time.time() < deadline:
-            for msg in observer.messages[audio_start:]:
-                parsed = _parse_output_message(msg)
-                if parsed and parsed[0] == AUDIOFILE_INSTANCE:
-                    outputs[parsed[1]] = parsed[2]
-            if outputs.get("length", 0) > 0 and outputs.get("num_channels", 0) > 0:
-                break
-            time.sleep(0.1)
+        try:
+            live = _wait_audiofile_live(base, timeout=45.0)
+            outputs = dict(live["outputs"])
+        except PipelineError:
+            outputs = {}
         _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/:bypass", 1)
-        _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/volume", 100)
-        _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/host_sync", 0)
+        for sym, value in (("volume", 100), ("host_sync", 0), ("loop_mode", 1),
+                           ("seek", 0), ("loop_start", 0), ("loop_end", 100),
+                           ("keep_loop_on_track", 0), ("quad_channels", 0)):
+            _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/" + sym, value)
         if existing_idx is None:
             saveas = _json_request(
                 opener, "GET",
@@ -1657,11 +1672,16 @@ def _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener):
         problems.append("Audio File path is %r, expected %r" % (param_value("audiofile", AUDIOFILE_PATH_PARAM), audio_target))
     audio_ports = ports("audiofile")
     nam_ports = ports("nam")
-    expected_audio = {"volume": 100.0, "enabled": 0.0, "host_sync": 0.0, "loop_mode": 1.0}
+    expected_audio = {"volume": 100.0, "host_sync": 0.0, "loop_mode": 1.0,
+                      "seek": 0.0, "loop_start": 0.0, "loop_end": 100.0,
+                      "keep_loop_on_track": 0.0, "quad_channels": 0.0}
     for sym, want in expected_audio.items():
         got = audio_ports.get(sym)
         if got is None or abs(float(got) - want) > 0.0005:
             problems.append("Audio File %s is %r, expected %s" % (sym, got, want))
+    got_enabled = audio_ports.get("enabled")
+    if got_enabled is None or float(got_enabled) not in (0.0, 1.0):
+        problems.append("Audio File enabled is %r, expected 0 or 1" % (got_enabled,))
     base_snapshot = next((s for s in snaps if s.get("name") == "Default"), None)
     base_ports = ((base_snapshot or {}).get("data") or {}).get("nam", {}).get("ports", {}) if base_snapshot else {}
     for sym in ("input_level", "output_level"):
@@ -1688,8 +1708,8 @@ def _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener):
             problems.append("missing connection %s -> %s" % (src, dst))
     if "<" + NAM_URI + ">" not in ttl:
         problems.append("missing NAM 2.0 plugin prototype")
-    if "<" + AUDIOFILE_URI + ">" not in ttl:
-        problems.append("missing Audio File plugin prototype")
+    if "<" + AUDIOFILE_PLUS_URI + ">" not in ttl:
+        problems.append("missing Audio File Plus plugin prototype")
 
     bindings = re.findall(r"<([^>\s/]+/[^>\s]+)>\s*[^<]*?midi:binding \[([^\]]*)\]", ttl, flags=re.S)
     found = []
@@ -1708,7 +1728,9 @@ def _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener):
         "snapshot_names": [s.get("name") for s in snaps],
         "nam_path": nam_target,
         "audio_path": audio_target,
-        "audio_ports": {k: audio_ports.get(k) for k in expected_audio},
+        "audio_ports": {k: audio_ports.get(k) for k in ("volume", "enabled", "host_sync", "loop_mode",
+                                                            "seek", "loop_start", "loop_end",
+                                                            "keep_loop_on_track", "quad_channels")},
         "nam_levels": {k: nam_ports.get(k) for k in ("input_level", "output_level")},
         "connections": ["%s -> %s" % pair for pair in arcs],
         "midi_binding": {"port": "audiofile/enabled", "channel": 13, "controller": 63,
@@ -1716,6 +1738,305 @@ def _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener):
         "addressings_json_keys": sorted(addr.keys()),
         "ttl_name": ttl_name,
     }
+
+
+def _read_sections_doc(path):
+    if not os.path.isfile(path):
+        raise PipelineError("sections.json not found: %s" % path)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise PipelineError("could not read %s: %s" % (path, e))
+    entries = doc.get("sections") if isinstance(doc, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise PipelineError("%s has no sections list" % path)
+    sections = []
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise PipelineError("%s section %d is not an object" % (path, idx))
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            raise PipelineError("%s section %d has no name" % (path, idx))
+        try:
+            start = float(entry["start"])
+            end = float(entry["end"])
+        except (KeyError, TypeError, ValueError):
+            raise PipelineError("%s section %r needs numeric start and end" % (path, name))
+        if not (math.isfinite(start) and math.isfinite(end)) or start < 0.0 or end <= start:
+            raise PipelineError("%s section %r has invalid range %.3f-%.3f" % (path, name, start, end))
+        sections.append({"name": name, "start": start, "end": end})
+    return sections
+
+
+def _find_named_section(sections, wanted):
+    wanted = (wanted or "").strip()
+    exact = [entry for entry in sections if entry["name"] == wanted]
+    if len(exact) == 1:
+        return exact[0]
+    if len(exact) > 1:
+        raise PipelineError("section name %r is ambiguous in sections.json" % wanted)
+    folded = [entry for entry in sections if entry["name"].casefold() == wanted.casefold()]
+    if len(folded) == 1:
+        return folded[0]
+    raise PipelineError("section %r not found in sections.json; available: %s" % (
+        wanted, ", ".join(entry["name"] for entry in sections)))
+
+
+def _section_percent(seconds, length, label):
+    if length <= 0.0:
+        raise PipelineError("Audio File Plus reports track length %.6f s, cannot map %s" % (length, label))
+    percent = 100.0 * seconds / length
+    if percent < -0.01 or percent > 100.01:
+        raise PipelineError("%s at %.3f s is outside Audio File Plus length %.3f s" % (label, seconds, length))
+    return round(max(0.0, min(100.0, percent)), 6)
+
+
+def _ui_host_port(base):
+    parts = urllib.parse.urlsplit(base)
+    return parts.hostname or PISTOMP_URL, parts.port or 80
+
+
+def _read_ui_state(base, settle=0.8):
+    host, port = _ui_host_port(base)
+    ws = _WebSocket(host, port)
+    try:
+        time.sleep(settle)
+        return list(ws.messages)
+    finally:
+        ws.close()
+
+
+def _parse_audiofile_live(messages, instance=AUDIOFILE_INSTANCE):
+    state = {"uri": None, "outputs": {}, "ports": {}, "parameters": {}}
+    for msg in messages:
+        if msg.startswith("add "):
+            parts = msg.split(" ")
+            if len(parts) >= 3 and parts[1] == instance:
+                state["uri"] = parts[2]
+            continue
+        parsed = _parse_output_message(msg)
+        if parsed and parsed[0] == instance:
+            state["outputs"][parsed[1]] = parsed[2]
+            continue
+        parsed = _parse_patch_message(msg)
+        if parsed and parsed["instance"] == instance:
+            state["parameters"][parsed["uri"]] = (parsed["writable"], parsed["value"])
+            continue
+        if msg.startswith("param_set "):
+            parts = msg.split(" ", 3)
+            if len(parts) == 4 and parts[1] == instance:
+                try:
+                    state["ports"][parts[2]] = float(parts[3])
+                except ValueError:
+                    pass
+    return state
+
+
+def _read_audiofile_live(base, settle=0.8):
+    return _parse_audiofile_live(_read_ui_state(base, settle=settle))
+
+
+def _wait_audiofile_live(base, timeout=45.0, settle=0.7):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = _read_audiofile_live(base, settle=settle)
+        if last.get("uri") not in (None, AUDIOFILE_PLUS_URI):
+            raise PipelineError("Practice Backing uses %r instead of Audio File Plus (%s); rebuild the board" % (
+                last.get("uri"), AUDIOFILE_PLUS_URI))
+        length = float(last["outputs"].get("length", 0.0) or 0.0)
+        channels = int(round(float(last["outputs"].get("num_channels", 0.0) or 0.0)))
+        if length > 0.0 and channels > 0:
+            return last
+        time.sleep(0.45)
+    raise PipelineError("Audio File Plus reported no file outputs after %.0f s: %r" % (timeout, last))
+
+
+def cmd_section(args):
+    song_dir = _song_dir(args)
+    state = _load_state(song_dir)
+    sections_arg = getattr(args, "sections", None) or "sections.json"
+    sections_path = sections_arg if os.path.isabs(sections_arg) else os.path.join(song_dir, sections_arg)
+    sections = _read_sections_doc(sections_path)
+    start_info = _find_named_section(sections, args.start_section)
+    end_info = _find_named_section(sections, args.end_section) if getattr(args, "end_section", None) else None
+    start_seconds = float(start_info["start"])
+    end_seconds = float(end_info["end"]) if end_info else None
+    if end_seconds is not None and end_seconds <= start_seconds:
+        raise PipelineError("loop end section %r ends at %.3f s, not after %r start %.3f s" % (
+            end_info["name"], end_seconds, start_info["name"], start_seconds))
+    loop = end_seconds is not None
+    keep_loop = bool(getattr(args, "keep_loop_on_track", False))
+    no_enable = bool(getattr(args, "no_enable", False))
+
+    deploy = state.get("deploy") or {}
+    audio_target = deploy.get("backing_target")
+    if not audio_target:
+        backing_path, _ = _resolve_backing(args, song_dir, state)
+        audio_target = USER_FILES + "/" + AUDIO_FOLDER + "/" + os.path.basename(backing_path)
+    song_title = os.path.basename(song_dir)
+    base, _, _ = _pistomp_hosts(args)
+    opener = _opener()
+    dry = bool(getattr(args, "dry_run", False))
+
+    status, _, cur = _request(opener, "GET", base + "/pedalboard/current", timeout=20)
+    current_bundle = cur.decode("utf-8", "replace").strip() if status == 200 else ""
+    live = _read_audiofile_live(base, settle=0.8)
+    path_now = live["parameters"].get(AUDIOFILE_PATH_PARAM, (0, ""))[1].strip()
+    length_now = float(live["outputs"].get("length", 0.0) or 0.0)
+    need_board = current_bundle != BOARD_BUNDLE
+    need_snapshot = (need_board or live.get("uri") != AUDIOFILE_PLUS_URI
+                     or path_now != audio_target)
+
+    if dry:
+        if length_now <= 0.0:
+            raise PipelineError("dry-run needs %r loaded with Audio File Plus length output; run without --dry-run first" % song_title)
+        pct_start = _section_percent(start_seconds, length_now, start_info["name"])
+        pct_loop_end = _section_percent(end_seconds, length_now, end_info["name"]) if loop else 100.0
+        print("dry-run: would load %s snapshot %r: %s" % (BOARD_TITLE, song_title, need_snapshot))
+        print("dry-run: would set host_sync 0, loop_mode 1, keep_loop_on_track %d, loop_start %s%%, loop_end %s%%, seek %s%%" % (
+            int(keep_loop), 0.0 if not loop else pct_start, pct_loop_end, pct_start))
+        return {"dry_run": True, "song": song_title, "length": length_now,
+                "start_section": start_info["name"], "start_seconds": start_seconds,
+                "start_percent": pct_start, "loop": loop,
+                "loop_start_percent": pct_start if loop else 0.0,
+                "loop_end_percent": pct_loop_end, "keep_loop_on_track": keep_loop}
+
+    if need_board:
+        _load_board(base, BOARD_BUNDLE, opener)
+        time.sleep(1.2)
+    if need_snapshot:
+        snapshots = _json_request(opener, "GET", base + "/snapshot/list", timeout=20)
+        names = {name: int(idx) for idx, name in snapshots.items()}
+        snap_name = song_title if song_title in names else getattr(args, "song", "")
+        if snap_name not in names:
+            raise PipelineError("Practice Backing has no snapshot named %r: %r" % (song_title, snapshots))
+        ok = _json_request(opener, "GET", base + "/snapshot/load?id=%d" % names[snap_name], timeout=30)
+        if ok is False:
+            raise PipelineError("MOD-UI refused to load snapshot %r" % snap_name)
+        time.sleep(0.8)
+
+    host, port = _ui_host_port(base)
+    sender = _WebSocket(host, port)
+    time.sleep(0.4)
+    observer = _WebSocket(host, port)
+    time.sleep(0.5)
+    try:
+        if not no_enable:
+            _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/:bypass", 0)
+        live = _read_audiofile_live(base, settle=0.6)
+        path_now = live["parameters"].get(AUDIOFILE_PATH_PARAM, (0, ""))[1].strip()
+        if path_now != audio_target:
+            _modui_patch_set(sender, observer, AUDIOFILE_INSTANCE, AUDIOFILE_PATH_PARAM, audio_target)
+            time.sleep(0.25)
+            if not no_enable:
+                _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/:bypass", 0)
+        live = _wait_audiofile_live(base, timeout=45.0)
+        length = float(live["outputs"]["length"])
+        pct_start = _section_percent(start_seconds, length, start_info["name"])
+        if loop:
+            pct_loop_start = pct_start
+            pct_loop_end = _section_percent(end_seconds, length, end_info["name"])
+        else:
+            pct_loop_start = 0.0
+            pct_loop_end = 100.0
+        if loop and pct_loop_end <= pct_loop_start:
+            raise PipelineError("loop range %.6f%%-%.6f%% is empty" % (pct_loop_start, pct_loop_end))
+
+        for sym, value in (("host_sync", 0.0), ("loop_mode", 1.0),
+                           ("keep_loop_on_track", 1.0 if keep_loop else 0.0),
+                           ("loop_start", pct_loop_start), ("loop_end", pct_loop_end)):
+            echo = _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/" + sym, value)
+            print("Audio File Plus %s=%s: %s" % (sym, value, echo))
+        # mod-host ignores a port write equal to the port's previous value, so a
+        # repeated seek to the last cue would not move after loop edits reset the
+        # transport. Nudge seek to another value first, then set the target.
+        seek_nudge = 0.0 if abs(pct_start) > 0.000001 else 100.0
+        _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/seek", seek_nudge)
+        echo = _modui_param_set(sender, observer, AUDIOFILE_INSTANCE + "/seek", pct_start)
+        print("Audio File Plus seek=%s: %s" % (pct_start, echo))
+
+        time.sleep(0.4)
+        verify = _read_audiofile_live(base, settle=0.6)
+        expected_ports = {"host_sync": 0.0, "loop_mode": 1.0,
+                          "keep_loop_on_track": 1.0 if keep_loop else 0.0,
+                          "loop_start": pct_loop_start, "loop_end": pct_loop_end, "seek": pct_start}
+        for sym, want in expected_ports.items():
+            got = verify["ports"].get(sym)
+            if got is None or abs(got - want) > 0.001:
+                raise PipelineError("Audio File Plus %s read back %r, expected %.6f" % (sym, got, want))
+
+        samples = []
+        if not no_enable:
+            tol_loop = max(0.35, 1.0 * 100.0 / length)
+            tol_jump = max(0.8, 5.0 * 100.0 / length)
+            interval = max(0.0, float(getattr(args, "verify_seconds", 1.5)))
+            first_pos = verify["outputs"].get("position")
+            if first_pos is not None:
+                if loop:
+                    if not (pct_loop_start - tol_loop <= first_pos <= pct_loop_end + tol_loop):
+                        first_pos = None
+                elif not (pct_start - tol_jump <= first_pos <= pct_start + tol_jump):
+                    first_pos = None
+            probe = verify
+            if first_pos is None:
+                deadline = time.time() + max(3.0, interval + 1.5)
+                while time.time() < deadline:
+                    probe = _read_audiofile_live(base, settle=0.45)
+                    pos = probe["outputs"].get("position")
+                    if pos is not None:
+                        if loop:
+                            if pct_loop_start - tol_loop <= pos <= pct_loop_end + tol_loop:
+                                first_pos = pos
+                                break
+                        elif pct_start - tol_jump <= pos <= pct_start + tol_jump:
+                            first_pos = pos
+                            break
+                    time.sleep(0.15)
+            if first_pos is None:
+                raise PipelineError("seek to %.6f%% did not move the playhead; last position %r (expected near %.6f%%)" % (
+                    pct_start, probe["outputs"].get("position") if probe else None, pct_start))
+            samples.append(round(first_pos, 5))
+            end_wait = time.time() + interval
+            while time.time() < end_wait:
+                probe = _read_audiofile_live(base, settle=0.45)
+                pos = probe["outputs"].get("position")
+                if pos is not None:
+                    samples.append(round(pos, 5))
+                    if loop and not (pct_loop_start - tol_loop <= pos <= pct_loop_end + tol_loop):
+                        raise PipelineError("playhead %.5f%% escaped loop %.6f%%-%.6f%% (tolerance %.2f%%)" % (
+                            pos, pct_loop_start, pct_loop_end, tol_loop))
+                time.sleep(0.1)
+        print("Section %r: %.3f-%.3f s -> seek %.6f%%" % (
+            start_info["name"], start_seconds, start_info["end"], pct_start))
+        if loop:
+            print("A/B loop %r..%r: %.3f-%.3f s -> loop_start %.6f%%, loop_end %.6f%%, keep_loop_on_track %d" % (
+                start_info["name"], end_info["name"], start_seconds, end_seconds,
+                pct_loop_start, pct_loop_end, int(keep_loop)))
+        else:
+            print("Loop reset to full track 0-100%; keep_loop_on_track 0")
+        if samples:
+            print("Playhead samples (percent): %s" % ", ".join("%.4f" % v for v in samples))
+        return {
+            "song": song_title,
+            "length": length,
+            "snapshot_loaded": need_snapshot,
+            "start_section": start_info["name"],
+            "start_seconds": start_seconds,
+            "start_percent": pct_start,
+            "loop": loop,
+            "end_section": end_info["name"] if end_info else None,
+            "end_seconds": end_seconds,
+            "loop_start_percent": pct_loop_start,
+            "loop_end_percent": pct_loop_end,
+            "keep_loop_on_track": keep_loop,
+            "ports": expected_ports,
+            "position_samples": samples,
+        }
+    finally:
+        observer.close()
+        sender.close()
 
 
 def _run_fresh_backup(hostname, backups_dir):
@@ -2403,6 +2724,48 @@ def _verify_desktop_live(desktop_url, pedalboards_dir, target_bundle, song_title
     }
 
 
+PLUS_ONLY_AUDIO_PORTS = ("quad_channels", "seek", "loop_start", "loop_end",
+                          "keep_loop_on_track", "view_start", "view_end", "lv2_cv_out_1")
+
+
+def _desktop_source_files_for_stock(source_files):
+    """Adapt a Pi-Stomp Audio File Plus bundle for MOD Desktop's stock Audio File."""
+    plus_bytes = AUDIOFILE_PLUS_URI.encode("utf-8")
+    if not any(name.endswith((".ttl", ".json")) and plus_bytes in data
+               for name, data in source_files.items()):
+        return source_files, False
+    paths = {"<audiofile/%s>" % port for port in PLUS_ONLY_AUDIO_PORTS}
+    out = {}
+    for name, data in source_files.items():
+        if name.endswith(".ttl"):
+            text = data.decode("utf-8", "replace")
+            if AUDIOFILE_PLUS_URI in text:
+                text = text.replace(AUDIOFILE_PLUS_URI, AUDIOFILE_URI)
+
+                def keep_ports(match):
+                    items = re.findall(r"<audiofile/[^>]+>", match.group(0))
+                    kept = [item for item in items if item not in paths]
+                    return "lv2:port " + " ,\n             ".join(kept) + " ;"
+
+                text = re.sub(r"lv2:port\s+(?:<audiofile/[^>]+>\s*(?:,\s*)?)+;", keep_ports, text)
+                blocks = text.split("\n\n")
+                blocks = [block for block in blocks
+                          if block.strip().split("\n", 1)[0].strip() not in paths]
+                text = "\n\n".join(blocks)
+                data = text.encode("utf-8")
+        elif name == "snapshots.json":
+            doc = json.loads(data.decode("utf-8"))
+            for snap in doc.get("snapshots") or []:
+                audio = ((snap.get("data") or {}).get("audiofile") or {})
+                ports = audio.get("ports")
+                if isinstance(ports, dict):
+                    for port in PLUS_ONLY_AUDIO_PORTS:
+                        ports.pop(port, None)
+            data = (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+        out[name] = data
+    return out, True
+
+
 def cmd_desktop(args):
     song_dir = _song_dir(args)
     state = _load_state(song_dir)
@@ -2428,6 +2791,9 @@ def cmd_desktop(args):
     with tempfile.TemporaryDirectory(prefix="guitar-pipeline-desktop-") as tmp:
         source_desc, source_bundle = _load_desktop_bundle_source(args, tmp)
         source_files = _read_bundle_tree(source_bundle)
+        source_files, converted_from_plus = _desktop_source_files_for_stock(source_files)
+        if converted_from_plus:
+            print("Converted Audio File Plus source bundle to stock Audio File for MOD Desktop")
         if "snapshots.json" not in source_files:
             raise PipelineError("source bundle %s has no snapshots.json" % source_bundle)
         try:
@@ -2799,6 +3165,18 @@ def main(argv=None):
     q.add_argument("--songs-dir", default=songs_default)
     q.add_argument("--dry-run", action="store_true")
 
+    q = sub.add_parser("section", help="Jump to a sections.json section or A/B loop with Audio File Plus")
+    q.add_argument("song")
+    q.add_argument("start_section", help="Section name from sections.json to jump to (or A/B loop start)")
+    q.add_argument("end_section", nargs="?", help="Optional section name for the A/B loop end")
+    q.add_argument("--sections", help="Path to sections.json (default: song folder's sections.json)")
+    q.add_argument("--keep-loop-on-track", action="store_true", help="Set Audio File Plus keep_loop_on_track to 1")
+    q.add_argument("--no-enable", action="store_true", help="Do not enable Audio File Plus playback (skip playhead motion check)")
+    q.add_argument("--verify-seconds", type=float, default=1.5, help="Seconds to sample the playhead after setting the cue")
+    q.add_argument("--pistomp", default=PISTOMP_URL)
+    q.add_argument("--songs-dir", default=songs_default)
+    q.add_argument("--dry-run", action="store_true")
+
     q = sub.add_parser("practice", help="Run split, sections, backing and deploy for one song")
     q.add_argument("song")
     q.add_argument("--audio")
@@ -2834,6 +3212,8 @@ def main(argv=None):
             cmd_backing(args)
         elif args.cmd == "deploy":
             cmd_deploy(args)
+        elif args.cmd == "section":
+            cmd_section(args)
         elif args.cmd == "desktop":
             cmd_desktop(args)
         elif args.cmd == "practice":

@@ -1,15 +1,15 @@
 # Guitar practice and Pi-Stomp tone pipeline
 
-A repeatable, $0, no-subscription route from an assigned song to a six-stem StemDeck practice session, a Tone3000 NAM capture and a footswitch-toggled backing track on the Pi-Stomp v3, with a parallel practice station in MOD Desktop 0.14.4 on the PC. Helper version 0.24.0.
+A repeatable, $0, no-subscription route from an assigned song to a six-stem StemDeck practice session, a Tone3000 NAM capture and a footswitch-toggled backing track on the Pi-Stomp v3, with a parallel practice station in MOD Desktop 0.14.4 on the PC. Helper version 0.25.0.
 
 ## What is installed
 
 | Piece | Where | Notes |
 | --- | --- | --- |
 | StemDeck v0.23.0 | `C:\StemDeck\StemDeck.exe` | Portable app; no installer exists. Keeps its library, models and settings inside `C:\StemDeck\data`. Local API at `http://127.0.0.1:8000`. |
-| Pipeline helper v0.24.0 | `C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py` | Python 3 standard library only. `lookup`, `search`, `add`, plus the backing workflow stages `split`, `sections`, `backing`, `deploy`, `desktop` and `practice`. |
+| Pipeline helper v0.25.0 | `C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py` | Python 3 standard library only. `lookup`, `search`, `add`, the backing workflow stages `split`, `sections`, `backing`, `deploy`, `desktop` and `practice`, and `section` for Audio File Plus jumps and A/B loops. |
 | Song folders | `C:\Users\bmogi\Music\GuitarPipeline\Songs\<Artist - Title>\` | `stems\`, `tone\`, `tone\alternates\`, `tone-notes.md`, `pistomp.txt`; workflow state in `practice.json`, tables in `sections.txt`, manual sections in `sections.json`, exported audio in `backing\`. |
-| Pi-Stomp boards | `http://pistomp.local/` | Generic `Practice Backing` board (NAM 2.0 + Audio File v150.22) with one snapshot per song; the older per-song boards remain as fallback. |
+| Pi-Stomp boards | `http://pistomp.local/` | Generic `Practice Backing` board (NAM 2.0 + Audio File Plus 4.2) with one snapshot per song; the older per-song boards remain on stock Audio File v150.22 as fallback, and both Audio File bundles stay installed side by side. |
 | MOD Desktop 0.14.4 | `C:\Program Files\MOD Desktop\` | Windows PC practice station with NAM 2.3 and Audio File 160 (Carla). Data, user files and user pedalboards live under the Windows Documents folder's `MOD Desktop` folder; on this PC Documents is OneDrive-redirected, so the live folder is `C:\Users\bmogi\OneDrive\Documents\MOD Desktop`. Web GUI at `http://127.0.0.1:18181`; its user files are `...\user-files\NAM Models` and `...\user-files\Audio Tracks`. |
 
 No account is needed for ToneAdapt community pages or Tone3000 capture downloads. Captures are for personal use only; do not share or redistribute them.
@@ -67,7 +67,7 @@ python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" add "Artis
 
 This creates the song folders, downloads the `.nam` files, and writes `tone-notes.md` and `pistomp.txt`.
 
-### 5. Backing track, sections and per-song snapshot (helper v0.23.0)
+### 5. Backing track, sections and per-song snapshot (helper v0.25.0)
 
 Put the song's split audio in StemDeck first, or keep an existing done StemDeck job. The helper records the job and all later state in the song folder's `practice.json`. Every stage accepts `--dry-run` and prints its plan without changing StemDeck, the Pi-Stomp or `practice.json`.
 
@@ -96,7 +96,7 @@ python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" deploy "Ar
 - `split` uploads local audio or submits a URL to StemDeck, polls `GET /api/jobs/{id}` and records the job id. A recorded job that is active is resumed; a recorded done job is reused. Cancel only with `--cancel`. A recorded failed job is replaced only when you pass a new `--audio` or `--url`.
 - `sections` writes only on a complete reconciliation. It PATCHes `GET/PATCH /api/jobs/{id}/sections` with `id`, `name`, `start`, `end`, `color`, inferred `kind` and `locked: true`, checks that the response says `sections_source: manual`, and saves `sections.json`. Re-running an unchanged table sends no PATCH.
 - `backing` exports every job stem except `guitar` at gain 1 through `GET /api/jobs/{id}/mixdown.flac` (or `.mp3` with `--format mp3`). Add `--omit drums` (repeatable) for a band mix without drums. It refuses if the job has no guitar stem, saves the file under `backing\` with the song name and omitted stems in its name, and records its path and SHA-256 in `practice.json`. Re-running an unchanged backing reuses the file; different omit sets each keep their own file.
-- `deploy` uploads the chosen `.nam` to Pi-Stomp `NAM Models` and the backing file to `Audio Tracks` through the MOD file manager on port 8081 (multipart `file[]`), skipping a file whose name and byte size already match. It loads `Practice Backing`, sets both paths through MOD-UI `patch_set`, sets Audio File Volume 100 and Host Sync 0 through `param_set`, and disables Audio File with `param_set :bypass 1` (MOD-UI records its designated `Enabled` port at 0 and the plugin as bypassed). The NAM plugin's input and output levels stay as the board base (the `Default` snapshot). Because MOD-UI drops MIDI addressings on designated ports such as `Enabled` when it loads a saved bundle, `deploy` repeats the footswitch D MIDI learn (temporarily adding the TouchOSC loopback MIDI device, sending CC 63 on channel 14, then restoring the original device list) before saving. It creates a snapshot named exactly the song title with `snapshot/saveas`, or updates the same-name snapshot with `snapshot/save` on a rerun (never a duplicate). It saves the `Practice Backing` bundle, reads back `snapshots.json` (and the main TTL) from `pack_bundle`, saves a fresh Pi-Stomp backup under `backups\pistomp-<UTC time>` (short dated folder so deep NAM model paths stay under Windows' 260-character limit), and restores the previously current board. Snapshot index, file paths, upload results and verification output are recorded in `practice.json`.
+- `deploy` uploads the chosen `.nam` to Pi-Stomp `NAM Models` and the backing file to `Audio Tracks` through the MOD file manager on port 8081 (multipart `file[]`), skipping a file whose name and byte size already match. It loads `Practice Backing`, sets both paths through MOD-UI `patch_set`, sets Audio File Volume 100, Host Sync 0, Loop Mode 1, Quad Channels 0, Seek 0, Loop Start 0, Loop End 100 and Keep Loop On Track 0 through `param_set`, and disables Audio File with `param_set :bypass 1` (MOD-UI records its designated `Enabled` port at 0 and the plugin as bypassed). While the backing loads, Audio File Plus is kept enabled and the helper polls its live `length`, `position` and other outputs before the final bypass and snapshot save, so the song snapshot stores the plus port defaults; `:bypass` is sent again after the output poll so the saved snapshot ends bypassed. The NAM plugin's input and output levels stay as the board base (the `Default` snapshot). Because MOD-UI drops MIDI addressings on designated ports such as `Enabled` when it loads a saved bundle, `deploy` repeats the footswitch D MIDI learn (temporarily adding the TouchOSC loopback MIDI device, sending CC 63 on channel 14, then restoring the original device list) before saving. It creates a snapshot named exactly the song title with `snapshot/saveas`, or updates the same-name snapshot with `snapshot/save` on a rerun (never a duplicate). It saves the `Practice Backing` bundle, reads back `snapshots.json` (and the main TTL) from `pack_bundle`, saves a fresh Pi-Stomp backup under `backups\pistomp-<UTC time>` (short dated folder so deep NAM model paths stay under Windows' 260-character limit), and restores the previously current board. Snapshot index, file paths, upload results and verification output are recorded in `practice.json`.
 - `practice` runs `split`, `sections`, `backing` and `deploy` in order in one command. Finished stages skip. Use `--skip-sections` to leave the saved sections unchanged when no reconciled table is available yet. `--nam` overrides the capture chosen from `pistomp.txt` or the song's `tone\` folder, and `--backing` overrides the recorded backing.
 
 One-command run for a song whose table reconciles:
@@ -105,7 +105,7 @@ One-command run for a song whose table reconciles:
 python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" practice "Artist - Title"
 ```
 
-On the Pi-Stomp select `Practice Backing` on the board menu, then long-press A or B to pick the song snapshot. Each song snapshot starts with the backing off. A click of footswitch D toggles Audio File `Enabled`, pausing or resuming the backing; A/B long-press navigates snapshots, C stays free (and long-press C opens the tuner). Each song snapshot stores both file paths, its NAM levels, Audio File Volume, `Enabled 0` and Host Sync 0. Loop Mode stays on, so the stock Audio File plugin repeats the whole file.
+On the Pi-Stomp select `Practice Backing` on the board menu, then long-press A or B to pick the song snapshot. Each song snapshot starts with the backing off. A click of footswitch D toggles Audio File Plus `Enabled`, pausing or resuming the backing; A/B long-press navigates snapshots, C stays free (and long-press C opens the tuner). Each song snapshot stores both file paths, its NAM levels, Audio File Volume, `Enabled 0`, Host Sync 0, Loop Mode 1, Seek 0, Loop Start 0, Loop End 100 and Keep Loop On Track 0. Loop Mode stays on, so Audio File Plus repeats the whole file until `section` sets a cue.
 
 ### 6. Put the captures on the Pi-Stomp v3
 
@@ -164,7 +164,7 @@ python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" desktop "A
 - It resolves the song's chosen `.nam` from `practice.json` (`nam`, falling back to `pistomp.txt`) and its backing from `practice.json` (`backing_last`); `--nam` and `--backing` override them.
 - It copies the `.nam` into `...\user-files\NAM Models\` and the backing file into `...\user-files\Audio Tracks\`, skipping a copy when the existing name and byte size match.
 - It reads the generic `Practice Backing` bundle from the Pi-Stomp at `GET http://pistomp.local/pedalboard/pack_bundle/?bundlepath=/home/pistomp/data/.pedalboards/Practice_Backing.pedalboard` (read-only). `--bundle-source` takes a local backup folder (such as a `backups\pistomp-...` directory), a `.pedalboard` folder, or a bundle `.tar.gz`/`.zip` when the Pi-Stomp is offline.
-- It writes `...\MOD Desktop\pedalboards\Practice_Backing.pedalboard`, replacing it when its content changes and leaving it untouched otherwise. Every snapshot's `/home/pistomp/data/user-files/...` NAM and Audio File paths are rewritten to the Windows user-files paths; the `Default` snapshot stays empty.
+- It writes `...\MOD Desktop\pedalboards\Practice_Backing.pedalboard`, replacing it when its content changes and leaving it untouched otherwise. Every snapshot's `/home/pistomp/data/user-files/...` NAM and Audio File paths are rewritten to the Windows user-files paths; the `Default` snapshot stays empty. When the source bundle names Audio File Plus on the Pi-Stomp, the stage converts its copies of the TTLs and snapshot port lists to stock Audio File for MOD Desktop (the stock plugin does not have Seek or Loop ports). The existing Desktop board remains stock until you rerun `desktop`; the conversion was checked by a dry run and offline bundle verification, not by loading the rewritten bundle into a running MOD Desktop.
 - The snapshot named after the song keeps NAM Input/Output levels and `quality_scale` 1, Audio File bypassed `true`, `enabled` 0, `volume` 100, `host_sync` 0 and `loop_mode` 1, so it starts with the backing off. A missing song snapshot is added from `Default`; an existing one is updated in place.
 - It verifies the saved `snapshots.json`, both staged files, the two plugin blocks, the five connections and the TTL title `Practice Backing`, and records the `desktop` block (bundle, user-files paths, sizes, SHA-256 values and verification) in `practice.json`.
 - When MOD Desktop answers at `127.0.0.1:18181`, it also checks `/pedalboard/list` shows `Practice Backing` unbroken and loads the song snapshot to confirm a non-empty NAM `patch_set` echo and Audio File `length` and `num_channels` above 0. It records the live result or records that the app was not answering. A running MOD Desktop caches its pedalboard list; the helper nudges that cache when the newly written board is not listed yet. The stage never writes to the Pi-Stomp or its backups.
@@ -180,12 +180,74 @@ python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" desktop "A
 
 The generic `Practice Backing` board is saved at `/home/pistomp/data/.pedalboards/Practice_Backing.pedalboard` alongside the per-song boards. Existing boards, banks, prior backups and boot-last are untouched; choose `Practice Backing` on the board menu yourself.
 
-- Plugins: Neural Amp Modeler 2.0 (`nam`) and stock Audio File v150.22 (`audiofile`). The base `Default` snapshot leaves both file paths empty; each song gets its own snapshot named after the song.
+- Plugins: Neural Amp Modeler 2.0 (`nam`) and Audio File Plus 4.2 (`urn:danmigdev:audiofile-plus`) on the Pi-Stomp; stock Audio File v150.22 remains installed for the older per-song boards. The base `Default` snapshot leaves both file paths empty; each song gets its own snapshot named after the song.
 - Wiring: `capture_1` -> `nam/input`; `nam/output` -> `playback_1` and `playback_2`; `audiofile/lv2_audio_out_1` -> `playback_1`; `audiofile/lv2_audio_out_2` -> `playback_2`.
-- Audio File: Loop Mode on, Host Sync 0, Volume 100. Each song snapshot sets Enabled 0 (Audio File bypassed).
+- Audio File Plus: Loop Mode on, Host Sync 0, Volume 100, Quad Channels 0, Seek 0, Loop Start 0, Loop End 100, Keep Loop On Track 0. Each song snapshot sets Enabled 0 (Audio File Plus bypassed).
 - Footswitch D click: MIDI learn bound Audio File `Enabled` to MIDI channel 14 (stored 0-based as channel 13), CC 63. A click pauses or resumes the backing. A/B long-press keeps snapshot navigation, and footswitch C click stays free (long-press C is the tuner). This board adds no Loop Mode binding.
 - The saved binding lives in `Practice_Backing.ttl` as `midi:binding` inside `<audiofile/enabled>`; `addressings.json` on this MOD-UI version holds only `{ "/bpm": [] }`. Verify both after saving a board.
 - A physical click of footswitch D on the Pi-Stomp is the final field check; the helper verifies the saved snapshot, paths, Enabled 0 and MIDI binding.
+
+## Audio File Plus for section jumps and A/B loops
+
+Two Audio File bundles now live on the Pi-Stomp side by side without touching the stock one:
+
+- Stock `audiofile.lv2` (`http://kxstudio.sf.net/carla/plugins/audiofile`, Audio File 150.22) remains installed for the older per-song boards.
+- Audio File Plus 4.2 (`urn:danmigdev:audiofile-plus`) is built from `github.com/danmigdev/Carla`, branch `audio-file-loop-seek`, commit `6d86dee9` (mod-plugin-builder recipe pin `3b676a64`) and installed at `/home/pistomp/.lv2/audiofile-plus.lv2/audiofile-plus.so`. The effect list grew from 683 to 684 entries; `/effect/get?uri=urn%3Adanmigdev%3Aaudiofile-plus` reports version 4.2, binary path and ports.
+
+`Practice Backing` was rebuilt in place: the stock `/graph/audiofile` plugin was removed and Audio File Plus added at the same instance path, then the two audio outputs were reconnected and the song snapshot, `Default` snapshot and footswitch D MIDI learn were rebuilt. The bundle now names `<urn:danmigdev:audiofile-plus>` in `Practice_Backing.ttl` and `effect-1/effect.ttl`; all 26 saved boards still load, and the stock Audio File plugin is still selectable for other boards.
+
+Audio File Plus ports used by the helper:
+
+| Port | Index | Meaning |
+| --- | --- | --- |
+| `seek` | 18 | One-shot playhead jump, 0-100% of file length (default 0). |
+| `loop_start` | 19 | A/B loop start, 0-100% (default 0). |
+| `loop_end` | 20 | A/B loop end, 0-100% (default 100). |
+| `keep_loop_on_track` | 21 | 1 starts a newly loaded track at loop start; 0 starts at 0 (default 0). |
+
+Seek and loop settings apply only while Host Sync is 0. Setting `loop_start` or `loop_end` while Loop Mode is on restarts playback from loop start. Hidden ports 22 `view_start` and 23 `view_end` are display-only. The plugin streams files over 30 s through a 6 s ring buffer, so a far jump flushes the buffer and can play silence until it refills.
+
+### Build and install Audio File Plus
+
+The Pi-Stomp's own web endpoint has no SSH access, so the aarch64 plugin was cross-built in a Debian bookworm container with the aarch64 cross compilers and `libsndfile1-dev:arm64` / `liblilv-dev:arm64`; the Pi-Stomp OS was not modified. From the fork checkout:
+
+```
+make msys2fix
+make -j4 HAVE_DGL=false HAVE_FFMPEG=false HAVE_FLUIDSYNTH=false HAVE_HYLIA=false \
+  HAVE_LIBLO=false HAVE_PYQT=false HAVE_YSFX=false HAVE_X11=false USING_JUCE=false \
+  NOOPT=true audiofile-plus
+```
+
+The build writes `bin/audiofile-plus.lv2/` with an aarch64 `audiofile-plus.so`, TTLs, manifest and modgui. Pack the bundle directory into a gzip tar whose top directory is `audiofile-plus.lv2`, then install it through MOD-UI:
+
+```
+curl -X POST -H "Content-Type: application/gzip" --data-binary @audiofile-plus-bundle.tar.gz http://pistomp.local/effect/install/
+```
+
+The install endpoint answers `installed: ["urn:danmigdev:audiofile-plus"]`, `bundles: ["audiofile-plus.lv2"]`. The saved installation archive from this build is `C:\Users\bmogi\Music\GuitarPipeline\backups\audiofile-plus-bundle-6d86dee9.tar.gz` (SHA-256 `b79ba881fa9193359f7db86a8808fab53a209e56b627bc2024ace915ee14bdef`).
+
+### Jump and A/B loop with `section`
+
+Use the `sections.json` written by the `sections` stage (`Name`, `start` and `end` in seconds); each value maps to `round(100 * seconds / length, 6)` using the live Audio File Plus `length` output. One section name jumps to its start with Loop Mode reset to full track; a second name sets an A/B loop from the first section's start to the second section's end.
+
+```
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" section "Artist - Title" "Verse"
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" section "Artist - Title" "Verse" "Chorus" --keep-loop-on-track
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" section "Artist - Title" "Verse" --sections "C:\path\to\sections.json" --verify-seconds 2.0
+```
+
+- `section` loads `Practice Backing` and the song snapshot when needed, enables Audio File Plus, sets Host Sync 0, Loop Mode 1, Keep Loop On Track 0 (or 1 with `--keep-loop-on-track`), Loop Start/Loop End (0/100 for a single-section jump, start/end percent for A/B), then sends Seek and reads back the port values and playhead samples. `--no-enable` skips enabling and the motion check; `--dry-run` prints the plan only.
+- MOD-UI/mod-host ignores a port write equal to that port's previous value, so `section` nudges Seek to another value before writing the target; otherwise a repeated jump to the same section after loop edits reset the transport would not move the playhead.
+- For the 215.353 s Are You Gonna Go My Way backing, 32.000 s maps to 14.859323%, 34.500 s to 16.020208%, 37.000 s to 17.181092% and 45.333 s to 21.050553%; the live tests observed the playhead jumping to about 15.0% after Seek 14.859323% and wrapping inside the 14.859323%-17.181092% A/B loop. The playhead position output is a percentage sampled through MOD-UI WebSockets; allow about 0.5 s per read and tolerance of a few percent for polling.
+- A section cue is a runtime action, not a saved snapshot: recall starts the backing from the beginning or loop start. A MIDI controller mapped to Seek uses 7-bit CC values (128 steps, about 1.70 s per step on the 215.353 s track); 14-bit pitchbend would give about 13 ms per step, but no footswitch binding is assigned to Seek or Loop Start/End on `Practice Backing`.
+
+### Rollback
+
+The pre-install backup is `C:\Users\bmogi\Music\GuitarPipeline\backups\pistomp-pre-audiofile-plus-20261223-180520` (26 boards: 10 custom, 16 factory; 4 banks; 355 user files; `pistomp_backup.zip` SHA-256 `5bdf5699023d51ed694e9a79bc952f00eae186426434114c706d8e0dc1a6b056`). To return to stock Audio File:
+
+1. Restore that backup with the existing Pi-Stomp restore route (or restore `Practice_Backing.pedalboard` from the archive); its `Practice Backing` bundle names stock `<http://kxstudio.sf.net/carla/plugins/audiofile>`.
+2. Optionally remove `/home/pistomp/.lv2/audiofile-plus.lv2` through MOD File Manager at `http://pistomp.local:8081/`; leaving it installed is harmless because the stock bundle and all older boards remain untouched and only boards explicitly using `urn:danmigdev:audiofile-plus` reference it.
+3. Recheck `http://pistomp.local/effect/list` and load a stock board; do not use the `section` command until the board is back on Audio File Plus.
 
 ## Back up and update the Pi-Stomp
 
@@ -241,9 +303,9 @@ These are the HTTP and WebSocket calls that the manual steps above use; useful f
 - All A2 and A1 captures for both songs are uploaded to the Pi-Stomp `NAM Models` folder.
 - Pi-Stomp updated from v3.0.3 to pi-Stomp OS 3.3.3 (reflash) and then to OS 3.4.2 through the recovery menu (System Menu > Updates and Recovery on 3.3.3, Recovery tile on 3.4.2, then Updates > Update all), restored from `C:\Users\bmogi\Music\GuitarPipeline\backups\pistomp-v3.0.3\` (9 custom boards, all user files, both DI recordings, four banks). Verified on 2026-12-22 on OS 3.4.2: the 9 custom boards, 4 banks, all 15 top-level NAM Models files and both boards' chosen A2 captures are intact. The device boots on factory board `AmpBud` until a board is chosen; select `Are You Gonna Go My Way` or a bank on the screen.
 - StemDeck v0.23.0 is installed with FFmpeg, CUDA torch and the six-stem models (`demucs_model: htdemucs_6s`, `demucs_device: cuda`). Existing done job `b00ad1446e4c` is Are You Gonna Go My Way (460 beats, 125 bar starts with a 5-beat pickup and a partial final bar); its 10 saved auto sections total 114 measures and do not reconcile with the grid, so no PATCH was sent to preserve them until a corrected `sections.txt` table is pasted.
-- Generic Pi-Stomp board `Practice Backing` (bundle `/home/pistomp/data/.pedalboards/Practice_Backing.pedalboard`) is saved with NAM 2.0 and stock Audio File v150.22 wired and footswitch D (MIDI channel 14, CC 63) bound to Audio File Enabled. It has snapshots `Default` and `Lenny Kravitz - Are You Gonna Go My Way` (index 1): NAM path `Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam` with Input/Output levels 0.0, Audio File path `Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac`, Volume 100, Enabled 0 (bypassed), Host Sync 0, Loop Mode 1. All 25 earlier boards, 4 banks and the earlier backups are untouched.
+- Generic Pi-Stomp board `Practice Backing` (bundle `/home/pistomp/data/.pedalboards/Practice_Backing.pedalboard`) is saved with NAM 2.0 and Audio File Plus 4.2 (`urn:danmigdev:audiofile-plus`) wired and footswitch D (MIDI channel 14, CC 63) bound to Audio File Enabled. It has snapshots `Default` and `Lenny Kravitz - Are You Gonna Go My Way` (index 1): NAM path `Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam` with Input/Output levels 0.0, Audio File path `Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac`, Volume 100, Enabled 0 (bypassed), Host Sync 0, Loop Mode 1, Seek 0, Loop Start 0, Loop End 100, Keep Loop On Track 0. The other 25 boards (9 custom, 16 factory) are unchanged and still load (any that include Audio File use stock v150.22); all 4 banks and earlier backups are untouched. The live Pi-Stomp test suite verified bundle metadata and live load, seek jump, A/B loop wrap, and loading all 26 boards.
 - MOD Desktop 0.14.4 is installed at `C:\Program Files\MOD Desktop` (NAM `lv2:minorVersion 2`, Audio File 160) with the Focusrite USB ASIO device chosen. The `desktop` stage staged song `Lenny Kravitz - Are You Gonna Go My Way` into `C:\Users\bmogi\OneDrive\Documents\MOD Desktop\user-files\NAM Models\` (297,289 bytes, SHA-256 `7ee1e454dba341c886d9a06c7f9ba59599c4315a3b0311d225b157f02f83a354`) and `...\Audio Tracks\` (28,174,987 bytes, SHA-256 `7d7b669a7570ba94a0c08cd92bf76abd12ae3381d9807e046f1b5773dd7d244b`), wrote `...\MOD Desktop\pedalboards\Practice_Backing.pedalboard` (SHA-256 `0c77a9597f89814502b7e4f4bf2e3e1830e8fe0b80b5d2806be1aa22cc6e52be`) and recorded the `desktop` block in the song's `practice.json`. Rerunning changed no staged file and left the Pi-Stomp boards and backups untouched. Live check on MOD Desktop: `Practice Backing` listed unbroken, snapshot loaded with non-empty NAM path echo, Audio File `length` 215.35 s and `num_channels` 2.
-- `Songs\Lenny Kravitz - Are You Gonna Go My Way\` holds `practice.json`, the exported no-guitar FLAC in `backing\` (28,174,987 bytes, SHA-256 `7d7b669a7570ba94a0c08cd92bf76abd12ae3381d9807e046f1b5773dd7d244b`), and the deployed snapshot state. The latest fresh Pi-Stomp backup is `C:\Users\bmogi\Music\GuitarPipeline\backups\pistomp-20261223-085737` (26 boards: 10 custom, 16 factory; 4 banks; 355 user files; archive SHA-256 `9a34b486fda2be7bdf01921c1b31820cb7bdd64121720e7db7314b3aca8fd3b7`).
+- `Songs\Lenny Kravitz - Are You Gonna Go My Way\` holds `practice.json`, the exported no-guitar FLAC in `backing\` (28,174,987 bytes, SHA-256 `7d7b669a7570ba94a0c08cd92bf76abd12ae3381d9807e046f1b5773dd7d244b`), and the deployed snapshot state. The latest fresh Pi-Stomp backup is `C:\Users\bmogi\Music\GuitarPipeline\backups\pistomp-20261224-030106` (26 boards: 10 custom, 16 factory; 4 banks; 355 user files; `pistomp_backup.zip` SHA-256 `1688747c6ec1469b17f419fa0a9c7c29f3d6405f4971f858d52e9538344c82d4`). The `deploy` rerun after the Audio File Plus rebuild verified the saved song snapshot has `bypassed: true` and `enabled: 0.0`, live `length` 215.35 s and 2 channels while loading, and the footswitch D binding (`audiofile/enabled`, channel 13, CC 63).
 - `Songs\Green Day - When I Come Around\` has tone captures and fallback board only; no backing or `practice.json` yet.
 
 ## Limits
@@ -252,8 +314,8 @@ These are the HTTP and WebSocket calls that the manual steps above use; useful f
 - A capture, IR and EQ get close to the record, not identical. Audition alternates on the Pi-Stomp through the Headrush FRFR if the first one feels off.
 - Tone3000 capture names are user-typed and carry no guaranteed provenance.
 - Only download and separate audio you have the right to use, and do not share stems or captures.
-- Stock Audio File v150.22 repeats or pauses only the whole file. It has no timecode seek, section jump or section loop, and the helper does not bind Loop Mode to footswitch C.
-- Audio File Plus is not installed or tested. Direct Google Docs reading, DeFormer stem splitting and new song downloads are out of scope for this workflow; paste the section table into `sections.txt` and use the local split or existing StemDeck job.
+- Stock Audio File v150.22 repeats or pauses only the whole file. It has no timecode seek, section jump or section loop, and the helper does not bind Loop Mode to footswitch C. Audio File Plus 4.2 adds Seek, Loop Start, Loop End and Keep Loop On Track on `Practice Backing` only.
+- Audio File Plus 4.2 is installed on the Pi-Stomp only; MOD Desktop 0.14.4 keeps stock Audio File 160 and has no seek or section loop. Direct Google Docs reading, DeFormer stem splitting and new song downloads are out of scope for this workflow; paste the section table into `sections.txt` and use the local split or existing StemDeck job.
 - `sections` never guesses boundaries: a measure count that disagrees with StemDeck's bar grid stops before PATCH and asks for a corrected table or grid.
 - MOD-UI's snapshot loader skips specially designated ports such as Audio File Enabled, so a song snapshot stores Enabled 0 with Audio File bypassed. Verify on the Pi-Stomp that switching songs leaves the backing off; the captain's footswitch press and recall check remain the field test.
 - MOD Desktop 0.14.4 is a parallel practice station, not a replacement for the Pi-Stomp, and its pedalboards stay on the PC. It has no Share button, Banks, Plugin Store or File Manager, and no footswitch on the PC: the copied MIDI binding needs a MIDI input and is untested. Copying a board back to the Pi-Stomp would need its plugin version fields rebuilt. Audio File still plays, pauses and repeats the whole file only (no seek or section jump).
@@ -261,3 +323,5 @@ These are the HTTP and WebSocket calls that the manual steps above use; useful f
 - The helper needs StemDeck 0.23.0 at `http://127.0.0.1:8000`, Pi-Stomp MOD-UI on port 80 and its file manager on port 8081; the `desktop` live check also uses `http://127.0.0.1:18181` when MOD Desktop is running. A saved board and a physical footswitch D press remain the final field checks; the helper verifies the saved snapshot paths, Enabled 0 and MIDI binding.
 - MOD-UI's bundle loader drops MIDI addressings on specially designated ports such as Audio File Enabled, so a saved `Practice Backing` reopened in MOD-UI loses the footswitch D binding until `deploy` repeats MIDI learn. `deploy` does that before every save; the 10-second loopback device use is restored afterward. If a deploy is interrupted mid-learn, check the Pi-Stomp MIDI device list.
 - MOD-UI's snapshot loader skips specially designated ports such as Audio File Enabled, so a song snapshot stores Enabled 0 with Audio File bypassed. Verify on the Pi-Stomp that switching songs leaves the backing off; the captain's footswitch press and recall check remain the field test.
+- Audio File Plus Seek and loop controls need Host Sync 0; `section` forces it. Seek and loop changes made through `section` are runtime cues, not snapshot data; a snapshot recall starts from the stored loop/full-track state. MIDI CC resolution is coarse (128 steps, about 1.70 s per step on the 215.353 s backing), so use `section` or snapshot recall for exact section jumps; no physical footswitch was tested for seek or A/B this round.
+- Files longer than 30 s stream through Audio File Plus's 6 s ring buffer, so a far seek may play silence until the buffer refills. The plugin was cross-built for aarch64 in a bookworm container; the Pi-Stomp's own build toolchain was not exercised. MOD-UI's `/effect/install/` has no documented uninstall endpoint, so rollback deletes the bundle through MOD File Manager if wanted or leaves it unused beside stock Audio File.

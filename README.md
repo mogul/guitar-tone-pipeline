@@ -8,7 +8,7 @@ The full, step-by-step instructions are in [`RUNBOOK.md`](RUNBOOK.md) at the rep
 
 | Path | What it is |
 | --- | --- |
-| `guitar_pipeline.py` | Python 3 standard-library helper (version 0.24.0). Commands: `lookup`, `search`, `add`, `split`, `sections`, `backing`, `deploy`, `desktop` and `practice`. |
+| `guitar_pipeline.py` | Python 3 standard-library helper (version 0.25.0). Commands: `lookup`, `search`, `add`, `split`, `sections`, `backing`, `deploy`, `desktop`, `practice` and `section`. |
 | `pistomp_backup.py` | Backs up the Pi-Stomp's custom boards, user files and banks over HTTP, with no SSH needed. |
 | `RUNBOOK.md` | The complete runbook: what to install, per-song steps, Pi-Stomp setup and update, the MOD Desktop practice stage, backup and restore, and limits. |
 | `songs/<Artist - Title>/` | Per-song configuration and tone notes. |
