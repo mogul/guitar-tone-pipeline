@@ -1,13 +1,13 @@
 # Guitar practice and Pi-Stomp tone pipeline
 
-A repeatable, $0, no-subscription route from an assigned song to a six-stem StemDeck practice session, a Tone3000 NAM capture and a footswitch-toggled backing track on the Pi-Stomp v3, with a parallel practice station in MOD Desktop 0.14.4 on the PC. Helper version 0.27.0.
+A repeatable, $0, no-subscription route from an assigned song to a six-stem StemDeck practice session, a Tone3000 NAM capture and a footswitch-toggled backing track on the Pi-Stomp v3, with a parallel practice station in MOD Desktop 0.14.4 on the PC. Helper version 0.28.0.
 
 ## What is installed
 
 | Piece | Where | Notes |
 | --- | --- | --- |
 | StemDeck v0.23.0 | `C:\StemDeck\StemDeck.exe` | Portable app; no installer exists. Keeps its library, models and settings inside `C:\StemDeck\data`. Local API at `http://127.0.0.1:8000`. |
-| Pipeline helper v0.27.0 | `C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py` | Python 3 standard library only. `lookup`, `search`, `add`, the backing workflow stages `split`, `sections`, `backing`, `rehearsal`, `deploy`, `desktop` and `practice`, `youtube` for one-command URL import with fresh cookies, and `section` for Audio File Plus jumps and A/B loops. |
+| Pipeline helper v0.28.0 | `C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py` | Python 3 standard library only. `lookup`, `search`, `add`, the backing workflow stages `split`, `sections` (local table, shared Google Sheet map, or StemDeck read-back), `backing`, `rehearsal`, `deploy`, `desktop` and `practice`, `youtube` for one-command URL import with fresh cookies, `section` for Audio File Plus jumps and A/B loops, and `sync` for no-argument Sheet sync. |
 | StemDeck YouTube cookies | `C:\StemDeck\data\cookies.txt` | Netscape cookies file refreshed from Firefox profile `firefox:Bret Mogilefsky`; StemDeck's Experimental `YouTube cookies` setting (`cookies_file`) points to it. Previous file is backed up as `cookies.txt.bak`. Keep both out of git, logs and evidence. |
 | Song folders | `C:\Users\bmogi\Music\GuitarPipeline\Songs\<Artist - Title>\` | `stems\`, `tone\`, `tone\alternates\`, `tone-notes.md`, `pistomp.txt`; workflow state in `practice.json`, tables in `sections.txt`, manual sections in `sections.json`, exported audio in `backing\`. |
 | Pi-Stomp boards | `http://pistomp.local/` | Generic `Practice Backing` board (NAM 2.0 + Audio File Plus 4.2) with one snapshot per song; the older per-song boards remain on stock Audio File v150.22 as fallback, and both Audio File bundles stay installed side by side. |
@@ -96,7 +96,7 @@ python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" add "Artis
 
 This creates the song folders, downloads the `.nam` files, and writes `tone-notes.md` and `pistomp.txt`.
 
-### 5. Backing track, sections and per-song snapshot (helper v0.27.0)
+### 5. Backing track, sections and per-song snapshot (helper v0.28.0)
 
 Put the song's split audio in StemDeck first, or keep an existing done StemDeck job. The helper records the job and all later state in the song folder's `practice.json`. Every stage accepts `--dry-run` and prints its plan without changing StemDeck, the Pi-Stomp or `practice.json`.
 
@@ -128,6 +128,44 @@ python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" rehearsal 
 - `backing` exports every job stem except `guitar` at gain 1 through `GET /api/jobs/{id}/mixdown.flac` (or `.mp3` with `--format mp3`). Add `--omit drums` (repeatable) for a band mix without drums. It refuses if the job has no guitar stem, saves the file under `backing\` with the song name and omitted stems in its name, and records its path and SHA-256 in `practice.json`. Re-running an unchanged backing reuses the file; different omit sets each keep their own file.
 - `deploy` uploads the chosen `.nam` to Pi-Stomp `NAM Models` and the backing file to `Audio Tracks` through the MOD file manager on port 8081 (multipart `file[]`), skipping a file whose name and byte size already match. It loads `Practice Backing`, sets both paths through MOD-UI `patch_set`, sets Audio File Volume 100, Host Sync 0, Loop Mode 1, Quad Channels 0, Seek 0, Loop Start 0, Loop End 100 and Keep Loop On Track 0 through `param_set`, and disables Audio File with `param_set :bypass 1` (MOD-UI records its designated `Enabled` port at 0 and the plugin as bypassed). While the backing loads, Audio File Plus is kept enabled and the helper polls its live `length`, `position` and other outputs before the final bypass and snapshot save, so the song snapshot stores the plus port defaults; `:bypass` is sent again after the output poll so the saved snapshot ends bypassed. The NAM plugin's input and output levels stay as the board base (the `Default` snapshot). Because MOD-UI drops MIDI addressings on designated ports such as `Enabled` when it loads a saved bundle, `deploy` repeats the footswitch D MIDI learn (temporarily adding the TouchOSC loopback MIDI device, sending CC 63 on channel 14, then restoring the original device list) before saving. It creates a snapshot named exactly the song title with `snapshot/saveas`, or updates the same-name snapshot with `snapshot/save` on a rerun (never a duplicate). It saves the `Practice Backing` bundle, reads back `snapshots.json` (and the main TTL) from `pack_bundle`, saves a fresh Pi-Stomp backup under `backups\pistomp-<UTC time>` (short dated folder so deep NAM model paths stay under Windows' 260-character limit), and restores the previously current board. Snapshot index, file paths, upload results and verification output are recorded in `practice.json`.
 - `practice` runs `split`, `sections`, `backing` and `deploy` in order in one command. Finished stages skip. Use `--skip-sections` to leave the saved sections unchanged when no reconciled table is available yet. `--nam` overrides the capture chosen from `pistomp.txt` or the song's `tone\` folder, and `--backing` overrides the recorded backing.
+
+#### Shared Google Sheet section corpus
+
+The preferred section source is one shared Google Sheet with a `Cover` tab and one map tab per charted song. The helper reads it directly through the Google Sheets API using a service-account key; the local `sections.txt` table remains an offline fallback.
+
+Cover headers (first row): `Artist`, `Song`, `Documented bpm`, `Method app link`, `Source link`, `Song map tab`, plus optional `StemDeck job` and `Notes`. Put the YouTube URL (or a `HYPERLINK` formula) in `Source link` and the exact map-tab title in `Song map tab`.
+
+Each map tab starts with a header row containing `Section` and `Bars`, then one row per section in song order. Extra columns to the right (Lead, Rhythm, Bass, Vocals, Notes) are for the band and are ignored by the helper. The helper selects the Section and Bars columns by header, skips a row when either cell is blank, skips `Total`, `Totals` or `Sum` rows by label, requires a positive integer in `Bars`, and rejects duplicate section names. Sheet reads require the header row; the headerless two-column fallback is only for local files.
+
+One-time setup: create a Google Cloud project, enable the Google Sheets API, create a service account and download its JSON key outside the repository, then share the Sheet with the service-account email as Viewer (Editor only if you use `--to-sheet`). Save the Sheet ID or URL and key path in `C:\Users\bmogi\Music\GuitarPipeline\sheet.json`:
+
+```json
+{"spreadsheet": "SHEET_ID_OR_URL", "cover_tab": "Cover", "key_file": "C:\\path\\outside\\repo\\service-account.json"}
+```
+
+Keys and tokens never print. Never commit the key file or `sheet.json`.
+
+```
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" youtube --from-sheet "Artist - Title" --skip-sections
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" sections "Artist - Title" --from-sheet --dry-run
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" sections "Artist - Title" --from-sheet
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" sync
+```
+
+- `youtube --from-sheet "Artist - Title"` takes the Source link and Cover values from the Cover tab, records them in `practice.json`, and imports the song. Pass `--skip-sections` when the map tab is not ready or the bar grid still needs fixing.
+- `sections --from-sheet "Artist - Title"` resolves the Cover row and map tab, reconciles the Section/Bars rows against StemDeck's grid, PATCHes the sections and writes `sections.json` with `source: "sheet"`, the spreadsheet id, tab name, Cover values (including documented bpm) and a hash of the rows. Documented bpm is stored only; boundary times still come from StemDeck's bar grid.
+- `sync` takes no arguments. It reads Cover, imports songs whose folder or StemDeck job is new, re-reads map tabs whose Section/Bars rows or Cover values changed, and skips songs that are up to date. Each song's last synced Cover and map hashes live in its `practice.json` under `sheet_sync`.
+- StemDeck duplicate bar marks at the same beat now collapse to the last mark in listed order, matching StemDeck's bar-grid behaviour; the helper prints how many were collapsed. Green Day's duplicate beat-3 mark yields 120 bar starts instead of stopping.
+
+For a song with no Method-app chart, turn on StemDeck's **Detect structure** before import, review the Sections ribbon and save it as manual, then read the sections back:
+
+```
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" sections "Artist - Title" --from-stemdeck
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" sections "Artist - Title" --from-stemdeck --to-sheet
+```
+
+Read-back requires a done job with unique non-empty section names. By default the first start is 0.0 s, the last end is the track duration, and each internal edge snaps to the nearest bar start; add `--exact` to keep StemDeck's seconds, or `--allow-auto` to accept automatic sections. It writes local `sections.json` (`source: "stemdeck"`), prints each boundary's shift, and prints a tab-separated `Section`/`Bars` block plus Cover row values for pasting. With `--to-sheet` and Editor access the helper creates or fills only blank map and Cover cells; it refuses to overwrite existing Section/Bars content or nonblank Cover cells and never touches player columns.
+
 
 One-command run for a song whose table reconciles:
 
@@ -473,7 +511,7 @@ These are the HTTP and WebSocket calls that the manual steps above use; useful f
 - Only download and separate audio you have the right to use, and do not share stems or captures.
 - Stock Audio File v150.22 repeats or pauses only the whole file. It has no timecode seek, section jump or section loop, and the helper does not bind Loop Mode to footswitch C. Audio File Plus 4.2 adds Seek, Loop Start, Loop End and Keep Loop On Track on `Practice Backing` and the four players of `Rehearsal Backing` only.
 - `Rehearsal Backing` mix state is driven by Stem Cycler CV outputs; the live check injects footswitch D values through the TouchOSC MIDI loopback as a stand-in for a physical press and reads MOD-UI ports and position outputs, not the audible waveform or the physical switch hardware. The footswitch alternates 127/0 between presses, so each click is one edge. The click track is only in the `click` file and is silent during stems-only rehearsal states; it plays in every playing state (111 through 001) while all four players run. A section set is built only for the sections named with `--section`; other sections use the whole-song snapshot until rebuilt. Rollback restores the previous current board; deleting `Rehearsal Backing` or the Stem Cycler bundle is manual through MOD-UI or the recorded backup restore. The `:bypass` CV fallback path is exercised by a host test; the live check follows whichever `cv_mode` the deploy recorded, so the live Pi-Stomp only uses `:bypass` if its MOD-UI refuses Enabled CV addressing.
-- Audio File Plus 4.2 is installed on the Pi-Stomp only; MOD Desktop 0.14.4 keeps stock Audio File 160 and has no seek or section loop. Direct Google Docs reading and DeFormer stem splitting are out of scope for this workflow; paste the section table into `sections.txt`, and download new songs with the `youtube` command, the local `split` command or an existing StemDeck job.
+- Audio File Plus 4.2 is installed on the Pi-Stomp only; MOD Desktop 0.14.4 keeps stock Audio File 160 and has no seek or section loop. Direct Google Docs reading (as opposed to the shared Google Sheet via the Sheets API) and DeFormer stem splitting are out of scope for this workflow; the local section table fallback stays in `sections.txt`, and new songs download with the `youtube` command, `sync`, the local `split` command or an existing StemDeck job.
 - `sections` never guesses boundaries: a measure count that disagrees with StemDeck's bar grid stops before PATCH and asks for a corrected table or grid.
 - MOD-UI's snapshot loader skips specially designated ports such as Audio File Enabled, so a song snapshot stores Enabled 0 with Audio File bypassed. Verify on the Pi-Stomp that switching songs leaves the backing off; the captain's footswitch press and recall check remain the field test.
 - MOD Desktop 0.14.4 is a parallel practice station, not a replacement for the Pi-Stomp, and its pedalboards stay on the PC. It has no Share button, Banks, Plugin Store or File Manager, and no footswitch on the PC: the copied MIDI binding needs a MIDI input and is untested. Copying a board back to the Pi-Stomp would need its plugin version fields rebuilt. Audio File still plays, pauses and repeats the whole file only (no seek or section jump).
