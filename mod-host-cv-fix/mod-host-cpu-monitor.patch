@@ -1,0 +1,357 @@
+diff -ruN mod-host-src/mod-host-45abf7a031019b8fb164fc46530e2b871df40cea/src/effects.c C:/Users/bmogi/AppData/Roaming/infinitary/crewmates/f0d26841/temp/mod-host-work/src/effects.c
+--- a/src/effects.c	2026-09-01 11:53:53.000000000 -0700
++++ b/src/effects.c	2026-12-23 23:42:17.094130800 -0800
+@@ -277,6 +277,7 @@
+ 
+ enum PostPonedEventType {
+     POSTPONED_PARAM_SET,
++    POSTPONED_CPU_MONITOR,
+     POSTPONED_OUTPUT_MONITOR,
+     POSTPONED_MIDI_PROGRAM_CHANGE,
+     POSTPONED_MIDI_MAP,
+@@ -428,6 +429,10 @@
+     jack_ringbuffer_t *events_out_buffer;
+     char *events_in_buffer_helper;
+ 
++    bool monitor_cpu;
++    bool monitor_cpu_reset;
++    float cpu_load;
++
+     // previous transport state
+     bool transport_rolling;
+     uint32_t transport_frame;
+@@ -621,10 +626,16 @@
+     int effect_id;
+ } postponed_process_output_buffer_event_t;
+ 
++typedef struct POSTPONED_CPU_MONITOR_EVENT_T {
++    int effect_id;
++    float cpu_load;
++} postponed_cpu_monitor_event_t;
++
+ typedef struct POSTPONED_EVENT_T {
+     enum PostPonedEventType type;
+     union {
+         postponed_parameter_event_t parameter;
++        postponed_cpu_monitor_event_t cpu_monitor;
+         postponed_midi_program_change_event_t program_change;
+         postponed_midi_map_event_t midi_map;
+         postponed_transport_event_t transport;
+@@ -714,7 +725,7 @@
+ static jack_nframes_t g_sample_rate, g_max_allowed_midi_delta;
+ static float g_sample_rate_f;
+ static const char **g_capture_ports, **g_playback_ports;
+-static int32_t g_midi_buffer_size, g_block_length;
++static int32_t g_midi_buffer_size, g_block_length, g_block_time_us;
+ static int32_t g_thread_policy, g_thread_priority;
+ #ifdef MOD_IO_PROCESSING_ENABLED
+ static jack_port_t *g_audio_in1_port;
+@@ -990,6 +1001,7 @@
+ static int BufferSize(jack_nframes_t nframes, void* data)
+ {
+     g_block_length = nframes;
++    g_block_time_us = nframes * 1e6 / g_sample_rate;
+     g_midi_buffer_size = jack_port_type_get_buffer_size(g_jack_global_client, JACK_DEFAULT_MIDI_TYPE);
+ 
+     if (data)
+@@ -1217,9 +1229,10 @@
+     // cached data, to make sure we only handle similar events once
+     bool got_midi_program = false;
+     bool got_transport = false;
+-    postponed_cached_effect_events cached_process_out_buf;
++    postponed_cached_effect_events cached_cpu_monitor, cached_process_out_buf;
+     postponed_cached_symbol_events cached_param_set, cached_output_mon;
+ 
++    cached_cpu_monitor.last_effect_id = -1;
+     cached_process_out_buf.last_effect_id = -1;
+     cached_param_set.last_effect_id = -1;
+     cached_output_mon.last_effect_id = -1;
+@@ -1227,6 +1240,7 @@
+     cached_param_set.last_symbol[MAX_CHAR_BUF_SIZE] = '\0';
+     cached_output_mon.last_symbol[0] = '\0';
+     cached_output_mon.last_symbol[MAX_CHAR_BUF_SIZE] = '\0';
++    INIT_LIST_HEAD(&cached_cpu_monitor.effects.siblings);
+     INIT_LIST_HEAD(&cached_process_out_buf.effects.siblings);
+     INIT_LIST_HEAD(&cached_param_set.symbols.siblings);
+     INIT_LIST_HEAD(&cached_output_mon.symbols.siblings);
+@@ -1275,6 +1289,20 @@
+             strncpy(cached_param_set.last_symbol, eventptr->event.parameter.symbol, MAX_CHAR_BUF_SIZE);
+             break;
+ 
++        case POSTPONED_CPU_MONITOR:
++            if (eventptr->event.cpu_monitor.effect_id == ignored_effect_id)
++                continue;
++            if (ShouldIgnorePostPonedEffectEvent(eventptr->event.cpu_monitor.effect_id, &cached_cpu_monitor))
++                continue;
++
++            snprintf(buf, FEEDBACK_BUF_SIZE, "cpu_monitor %i %f", eventptr->event.cpu_monitor.effect_id,
++                                                                  eventptr->event.cpu_monitor.cpu_load);
++            socket_send_feedback_debug(buf);
++
++            // save for fast checkup next time
++            cached_cpu_monitor.last_effect_id = eventptr->event.cpu_monitor.effect_id;
++            break;
++
+         case POSTPONED_OUTPUT_MONITOR:
+             if (eventptr->event.parameter.effect_id == ignored_effect_id)
+                 continue;
+@@ -1547,6 +1575,11 @@
+     postponed_cached_effect_list_data *peffect;
+     postponed_cached_symbol_list_data *psymbol;
+ 
++    list_for_each_safe(it, it2, &cached_cpu_monitor.effects.siblings)
++    {
++        peffect = list_entry(it, postponed_cached_effect_list_data, siblings);
++        free(peffect);
++    }
+     list_for_each_safe(it, it2, &cached_process_out_buf.effects.siblings)
+     {
+         peffect = list_entry(it, postponed_cached_effect_list_data, siblings);
+@@ -1739,10 +1772,15 @@
+     }
+ 
+     /* common variables */
++    const bool monitor_cpu = effect->monitor_cpu;
+     bool needs_post = false;
+     const float *buffer_in;
+     float *buffer_out;
+     float value;
++    uint64_t time_start;
++
++    if (monitor_cpu)
++        time_start = time_ns_get();
+ 
+     /* transport */
+     uint8_t stack_buf[MAX_CHAR_BUF_SIZE+1];
+@@ -2284,6 +2322,37 @@
+     if (effect->hints & HINT_STATE_UNSAFE)
+         pthread_mutex_unlock(&effect->state_restore_mutex);
+ 
++    if (monitor_cpu)
++    {
++        if (effect->monitor_cpu_reset)
++        {
++            effect->cpu_load = 0.f;
++            effect->monitor_cpu_reset = false;
++        }
++
++        float cpu_load = ((int32_t)(time_ns_get() - time_start) / g_block_time_us) * 0.001f;
++
++        if (cpu_load > effect->cpu_load)
++        {
++            effect->cpu_load = cpu_load;
++
++            postponed_event_list_data* const posteventptr = rtsafe_memory_pool_allocate_atomic(g_rtsafe_mem_pool);
++
++            if (posteventptr != NULL)
++            {
++                posteventptr->event.type = POSTPONED_CPU_MONITOR;
++                posteventptr->event.cpu_monitor.effect_id = effect->instance;
++                posteventptr->event.cpu_monitor.cpu_load  = cpu_load;
++
++                pthread_mutex_lock(&g_rtsafe_mutex);
++                list_add_tail(&posteventptr->siblings, &g_rtsafe_list);
++                pthread_mutex_unlock(&g_rtsafe_mutex);
++
++                needs_post = true;
++            }
++        }
++    }
++
+     if (needs_post)
+         sem_post(&g_postevents_semaphore);
+ 
+@@ -3927,6 +3996,8 @@
+         return ERR_JACK_CLIENT_CREATION;
+     }
+ 
++    time_ns_init();
++
+     memset(g_effects, 0, sizeof(g_effects));
+ 
+     INIT_LIST_HEAD(&g_rtsafe_list);
+@@ -3963,6 +4034,7 @@
+     /* Get buffers size */
+     g_block_length = jack_get_buffer_size(g_jack_global_client);
+     g_sample_rate = jack_get_sample_rate(g_jack_global_client);
++    g_block_time_us = g_block_length * 1e6 / g_sample_rate;
+     g_sample_rate_f = g_sample_rate;
+     g_midi_buffer_size = jack_port_type_get_buffer_size(g_jack_global_client, JACK_DEFAULT_MIDI_TYPE);
+     g_max_allowed_midi_delta = (jack_nframes_t)(g_sample_rate * 0.2); // max 200ms of allowed delta
+@@ -8088,6 +8160,30 @@
+     return SUCCESS;
+ }
+ 
++int effects_monitor_cpu_load(int enable, int num_effects, int *effects)
++{
++    if (num_effects <= 0)
++        return ERR_INVALID_OPERATION;
++
++    effect_t *effect;
++
++    for (int i = 0, effect_id; i < num_effects; i++)
++    {
++        effect_id = effects[i];
++        if (InstanceExist(effect_id))
++        {
++            effect = &g_effects[effect_id];
++
++            if (enable != 0)
++                effect->monitor_cpu_reset = true;
++
++            effect->monitor_cpu = enable != 0;
++        }
++    }
++
++    return SUCCESS;
++}
++
+ int effects_monitor_midi_program(int channel, int enable)
+ {
+     if (channel < 0 || channel > 15)
+@@ -8216,6 +8312,20 @@
+ 
+     if (! g_postevents_ready)
+     {
++        // recalculate max cpu usage again
++        for (int i = 0; i < MAX_INSTANCES; ++i)
++        {
++            effect_t *effect = &g_effects[i];
++
++            if (effect->lilv_instance == NULL)
++                continue;
++            if (effect->lilv_plugin == NULL)
++                continue;
++
++            if (effect->monitor_cpu)
++                effect->monitor_cpu_reset = true;
++        }
++
+         g_postevents_ready = true;
+         sem_post(&g_postevents_semaphore);
+     }
+diff -ruN mod-host-src/mod-host-45abf7a031019b8fb164fc46530e2b871df40cea/src/effects.h C:/Users/bmogi/AppData/Roaming/infinitary/crewmates/f0d26841/temp/mod-host-work/src/effects.h
+--- a/src/effects.h	2026-09-01 11:53:53.000000000 -0700
++++ b/src/effects.h	2026-12-23 23:42:10.479721500 -0800
+@@ -181,6 +181,7 @@
+ int effects_aggregated_midi_enable(int enable);
+ int effects_freewheeling_enable(int enable);
+ int effects_processing_enable(int enable);
++int effects_monitor_cpu_load(int enable, int num_effects, int *effects);
+ int effects_monitor_midi_program(int channel, int enable);
+ void effects_transport(int rolling, double beats_per_bar, double beats_per_minute);
+ int effects_transport_sync_mode(const char *mode);
+diff -ruN mod-host-src/mod-host-45abf7a031019b8fb164fc46530e2b871df40cea/src/mod-host.c C:/Users/bmogi/AppData/Roaming/infinitary/crewmates/f0d26841/temp/mod-host-work/src/mod-host.c
+--- a/src/mod-host.c	2026-09-01 11:53:53.000000000 -0700
++++ b/src/mod-host.c	2026-12-23 23:42:10.478721800 -0800
+@@ -297,6 +297,33 @@
+     protocol_response_int(resp, proto);
+ }
+ 
++static void monitor_cpu_load_cb(proto_t *proto)
++{
++    int instance_count = atoi(proto->list[2]);
++    if (instance_count == 0)
++    {
++        protocol_response_int(ERR_ASSIGNMENT_INVALID_OP, proto);
++        return;
++    }
++
++    int *instances = malloc(sizeof(int) * instance_count);
++    if (instances != NULL)
++    {
++        for (int i = 0; i < instance_count; i++)
++            instances[i] = atoi(proto->list[3 + i]);
++    }
++    else
++    {
++        protocol_response_int(ERR_MEMORY_ALLOCATION, proto);
++        return;
++    }
++
++    int resp = effects_monitor_cpu_load(atoi(proto->list[1]), instance_count, instances);
++    protocol_response_int(resp, proto);
++
++    free(instances);
++}
++
+ static void monitor_midi_program_cb(proto_t *proto)
+ {
+     int resp;
+@@ -690,6 +717,7 @@
+     protocol_add_command(EFFECT_SET_BPB, effects_set_beats_per_bar_cb);
+     protocol_add_command(MONITOR_ADDR_SET, monitor_addr_set_cb);
+     protocol_add_command(MONITOR_OUTPUT, monitor_output_cb);
++    protocol_add_command(MONITOR_CPU_LOAD, monitor_cpu_load_cb);
+     protocol_add_command(MONITOR_MIDI_PROGRAM, monitor_midi_program_cb);
+     protocol_add_command(MIDI_LEARN, midi_learn_cb);
+     protocol_add_command(MIDI_MAP, midi_map_cb);
+diff -ruN mod-host-src/mod-host-45abf7a031019b8fb164fc46530e2b871df40cea/src/mod-host.h C:/Users/bmogi/AppData/Roaming/infinitary/crewmates/f0d26841/temp/mod-host-work/src/mod-host.h
+--- a/src/mod-host.h	2026-09-01 11:53:53.000000000 -0700
++++ b/src/mod-host.h	2026-12-23 23:42:10.478721800 -0800
+@@ -69,6 +69,7 @@
+ #define EFFECT_SET_BPB       "set_bpb %f"
+ #define MONITOR_ADDR_SET     "monitor %s %i %i"
+ #define MONITOR_OUTPUT       "monitor_output %i %s"
++#define MONITOR_CPU_LOAD     "monitor_cpu_load %i %i ..."
+ #define MONITOR_MIDI_PROGRAM "monitor_midi_program %i %i"
+ #define MIDI_LEARN           "midi_learn %i %s %f %f"
+ #define MIDI_MAP             "midi_map %i %s %i %i %f %f"
+diff -ruN mod-host-src/mod-host-45abf7a031019b8fb164fc46530e2b871df40cea/src/utils.c C:/Users/bmogi/AppData/Roaming/infinitary/crewmates/f0d26841/temp/mod-host-work/src/utils.c
+--- a/src/utils.c	2026-09-01 11:53:53.000000000 -0700
++++ b/src/utils.c	2026-12-23 23:42:10.480722300 -0800
+@@ -25,6 +25,7 @@
+ #include "utils.h"
+ #include <math.h>
+ #include <string.h>
++#include <time.h>
+ 
+ 
+ /*
+@@ -244,3 +245,32 @@
+     strcpy(copy, str);
+     return copy;
+ }
++
++
++#if defined(__ARM_ARCH_8A) && !defined(_MOD_DEVICE_DUOX)
++static uint64_t _cntfrq_ratio = 0;
++#endif
++
++void time_ns_init()
++{
++#if defined(__ARM_ARCH_8A) && !defined(_MOD_DEVICE_DUOX)
++    uint64_t r;
++    asm volatile("mrs %0, CNTFRQ_EL0" : "=r"(r));
++    // 1e6 for MHz clock speed, then converted to nano-seconds ratio
++    _cntfrq_ratio = 1000 / (r / 1e6);
++#endif
++}
++
++
++uint64_t time_ns_get()
++{
++#if defined(__ARM_ARCH_8A) && !defined(_MOD_DEVICE_DUOX)
++    uint64_t r;
++    asm volatile("mrs %0, CNTVCT_EL0" : "=r"(r));
++    return r * _cntfrq_ratio;
++#else
++    struct timespec time;
++    clock_gettime(CLOCK_MONOTONIC_RAW, &time);
++    return (uint64_t) time.tv_sec * 1e9 + (uint64_t) time.tv_nsec;
++#endif
++}
+diff -ruN mod-host-src/mod-host-45abf7a031019b8fb164fc46530e2b871df40cea/src/utils.h C:/Users/bmogi/AppData/Roaming/infinitary/crewmates/f0d26841/temp/mod-host-work/src/utils.h
+--- a/src/utils.h	2026-09-01 11:53:53.000000000 -0700
++++ b/src/utils.h	2026-12-23 23:42:10.479721500 -0800
+@@ -130,6 +130,10 @@
+     return value < min ? min : (value > max ? max : value);
+ }
+ 
++// get time in nanoseconds
++void time_ns_init();
++uint64_t time_ns_get();
++
+ 
+ /*
+ ************************************************************************************************************************

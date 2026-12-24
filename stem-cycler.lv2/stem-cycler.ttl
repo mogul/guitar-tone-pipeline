@@ -1,0 +1,96 @@
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix mod:  <http://moddevices.com/ns/mod#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix units: <http://lv2plug.in/ns/extensions/units#> .
+
+<urn:mogul:stem-cycler>
+	a lv2:Plugin, mod:ControlVoltagePlugin ;
+	doap:name "Stem Cycler" ;
+	lv2:minorVersion 1 ;
+	lv2:microVersion 0 ;
+
+	rdfs:comment """
+Cycle the four backing players through the eight stem mix states. One
+footswitch edge on Next advances one state through 000, 111, 110, 101, 100,
+011, 010, 001 and back to 000, with bits read bass, drums, vocals. Values of
+Next at or below 0.25 are low, at or above 0.75 high, and between are neutral;
+neutral clears the edge without advancing. A change of Tag resets the state to
+000 and ignores a Next edge in the same process block. Run, Seek and the stem
+gates are control voltage outputs: state 000 parks the players with Run 0 V,
+Seek 10 V and all gates 10 V; playing states hold Run 10 V and Seek 0 V and
+set each gate to 10 V when its stem is on and 0 V when off, ramping gate
+changes over about 15 ms.
+""" ;
+
+	lv2:port
+	[
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 0 ;
+		lv2:symbol "next" ;
+		lv2:name "Next" ;
+		lv2:default 0.5 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 1.0 ;
+	],
+	[
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 1 ;
+		lv2:symbol "tag" ;
+		lv2:name "Tag" ;
+		lv2:default 0 ;
+		lv2:minimum 0 ;
+		lv2:maximum 127 ;
+		lv2:portProperty lv2:integer ;
+	],
+	[
+		a lv2:OutputPort, lv2:CVPort, mod:CVPort ;
+		lv2:index 2 ;
+		lv2:symbol "run" ;
+		lv2:name "Run" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 10.0 ;
+		units:unit mod:volts ;
+	],
+	[
+		a lv2:OutputPort, lv2:CVPort, mod:CVPort ;
+		lv2:index 3 ;
+		lv2:symbol "seek" ;
+		lv2:name "Seek" ;
+		lv2:default 10.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 10.0 ;
+		units:unit mod:volts ;
+	],
+	[
+		a lv2:OutputPort, lv2:CVPort, mod:CVPort ;
+		lv2:index 4 ;
+		lv2:symbol "gate_bass" ;
+		lv2:name "Gate Bass" ;
+		lv2:default 10.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 10.0 ;
+		units:unit mod:volts ;
+	],
+	[
+		a lv2:OutputPort, lv2:CVPort, mod:CVPort ;
+		lv2:index 5 ;
+		lv2:symbol "gate_drums" ;
+		lv2:name "Gate Drums" ;
+		lv2:default 10.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 10.0 ;
+		units:unit mod:volts ;
+	],
+	[
+		a lv2:OutputPort, lv2:CVPort, mod:CVPort ;
+		lv2:index 6 ;
+		lv2:symbol "gate_vocals" ;
+		lv2:name "Gate Vocals" ;
+		lv2:default 10.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 10.0 ;
+		units:unit mod:volts ;
+	]
+.

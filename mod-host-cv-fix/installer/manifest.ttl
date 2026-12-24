@@ -1,0 +1,7 @@
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+<urn:mogul:modhost-cvfix-installer>
+	a lv2:Plugin ;
+	lv2:binary <modhost-installer.so> ;
+	rdfs:seeAlso <modhost-installer.ttl> .
