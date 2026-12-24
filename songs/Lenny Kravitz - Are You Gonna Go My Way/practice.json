@@ -1,0 +1,245 @@
+{
+  "version": 1,
+  "job_id": "b00ad1446e4c",
+  "job_status": "done",
+  "job_title": "Lenny Kravitz - Are You Gonna Go My Way (Official Music Video)",
+  "split": {
+    "job_id": "b00ad1446e4c",
+    "status": "done",
+    "title": "Lenny Kravitz - Are You Gonna Go My Way (Official Music Video)",
+    "duration": 215.0,
+    "bpm": 129,
+    "stems": [
+      "drums",
+      "bass",
+      "guitar",
+      "piano",
+      "other",
+      "vocals"
+    ],
+    "selected_stems": [
+      "drums",
+      "bass",
+      "guitar",
+      "piano",
+      "other",
+      "vocals"
+    ],
+    "source_format": null,
+    "updated_utc": "2026-12-23T08:41:29Z"
+  },
+  "backing": {
+    "flac|guitar": {
+      "path": "backing/Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac",
+      "file": "Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac",
+      "format": "flac",
+      "bytes": 28174987,
+      "sha256": "7d7b669a7570ba94a0c08cd92bf76abd12ae3381d9807e046f1b5773dd7d244b",
+      "stems": [
+        "drums",
+        "bass",
+        "piano",
+        "other",
+        "vocals"
+      ],
+      "omitted": [
+        "guitar"
+      ],
+      "gains": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "job_id": "b00ad1446e4c",
+      "export_url": "http://127.0.0.1:8000/api/jobs/b00ad1446e4c/mixdown.flac?stems=drums%2Cbass%2Cpiano%2Cother%2Cvocals&gains=1%2C1%2C1%2C1%2C1",
+      "updated_utc": "2026-12-23T08:22:15Z"
+    }
+  },
+  "backing_last": {
+    "key": "flac|guitar",
+    "path": "backing/Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac",
+    "format": "flac",
+    "omit": [
+      "guitar"
+    ]
+  },
+  "nam": {
+    "path": "tone/Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam",
+    "file": "Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam"
+  },
+  "deploy": {
+    "board": "Practice Backing",
+    "bundle": "/home/pistomp/data/.pedalboards/Practice_Backing.pedalboard",
+    "snapshot_name": "Lenny Kravitz - Are You Gonna Go My Way",
+    "snapshot_index": 1,
+    "nam_file": "Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam",
+    "nam_target": "/home/pistomp/data/user-files/NAM Models/Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam",
+    "backing_file": "Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac",
+    "backing_target": "/home/pistomp/data/user-files/Audio Tracks/Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac",
+    "backing_key": "flac|guitar",
+    "uploads": {
+      "nam": {
+        "status": "skipped",
+        "url": "http://pistomp.local:8081/download/file/NAM%20Models/Lenny%20Kravitz%20-%20Are%20You%20Gonna%20Go%20My%20Way%20%28Tone3000%2072212%20598076%29.nam"
+      },
+      "backing": {
+        "status": "skipped",
+        "url": "http://pistomp.local:8081/download/file/Audio%20Tracks/Lenny%20Kravitz%20-%20Are%20You%20Gonna%20Go%20My%20Way%20-%20backing%20%28no%20guitar%29.flac"
+      }
+    },
+    "live": {
+      "updated_existing": true,
+      "audio_outputs": {},
+      "nam_patch_echo": "patch_set /graph/nam 1 http://github.com/mikeoliphant/neural-amp-modeler-lv2#model p /home/pistomp/data/user-files/NAM Models/Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam",
+      "audio_patch_echo": "patch_set /graph/audiofile 1 http://kxstudio.sf.net/carla/file/audio p /home/pistomp/data/user-files/Audio Tracks/Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac"
+    },
+    "verification": {
+      "snapshot_index": 1,
+      "snapshot_count": 2,
+      "snapshot_names": [
+        "Default",
+        "Lenny Kravitz - Are You Gonna Go My Way"
+      ],
+      "nam_path": "/home/pistomp/data/user-files/NAM Models/Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam",
+      "audio_path": "/home/pistomp/data/user-files/Audio Tracks/Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac",
+      "audio_ports": {
+        "volume": 100.0,
+        "enabled": 0.0,
+        "host_sync": 0.0,
+        "loop_mode": 1.0
+      },
+      "nam_levels": {
+        "input_level": 0.0,
+        "output_level": 0.0
+      },
+      "connections": [
+        "capture_1 -> nam/input",
+        "nam/output -> playback_1",
+        "nam/output -> playback_2",
+        "audiofile/lv2_audio_out_1 -> playback_1",
+        "audiofile/lv2_audio_out_2 -> playback_2"
+      ],
+      "midi_binding": {
+        "port": "audiofile/enabled",
+        "channel": 13,
+        "controller": 63,
+        "saved_in": "Practice_Backing.ttl"
+      },
+      "addressings_json_keys": [
+        "/bpm"
+      ],
+      "ttl_name": "Practice_Backing.pedalboard/Practice_Backing.ttl"
+    },
+    "backup": {
+      "dir": "C:\\Users\\bmogi\\Music\\GuitarPipeline\\backups\\pistomp-20261223-085737",
+      "manifest": "C:\\Users\\bmogi\\Music\\GuitarPipeline\\backups\\pistomp-20261223-085737\\backup-manifest.json",
+      "archive": "C:\\Users\\bmogi\\Music\\GuitarPipeline\\backups\\pistomp-20261223-085737\\pistomp_backup.zip",
+      "archive_sha256": "9a34b486fda2be7bdf01921c1b31820cb7bdd64121720e7db7314b3aca8fd3b7",
+      "created_utc": "2026-12-23T08:59:39Z",
+      "boards": 26
+    },
+    "current_before": "/home/pistomp/data/.pedalboards/When_I_Come_Arou.pedalboard",
+    "restored_board": "/home/pistomp/data/.pedalboards/When_I_Come_Arou.pedalboard",
+    "updated_utc": "2026-12-23T08:59:46Z"
+  },
+  "desktop": {
+    "board": "Practice Backing",
+    "bundle": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\pedalboards\\Practice_Backing.pedalboard",
+    "bundle_source": "http://pistomp.local/pedalboard/pack_bundle/?bundlepath=/home/pistomp/data/.pedalboards/Practice_Backing.pedalboard",
+    "bundle_sha256": "0c77a9597f89814502b7e4f4bf2e3e1830e8fe0b80b5d2806be1aa22cc6e52be",
+    "user_files": {
+      "dir": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\user-files",
+      "nam": {
+        "path": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\user-files\\NAM Models\\Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam",
+        "file": "Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam",
+        "source": "tone/Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam",
+        "action": "skipped",
+        "bytes": 297289,
+        "sha256": "7ee1e454dba341c886d9a06c7f9ba59599c4315a3b0311d225b157f02f83a354"
+      },
+      "backing": {
+        "path": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\user-files\\Audio Tracks\\Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac",
+        "file": "Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac",
+        "key": "flac|guitar",
+        "source": "backing/Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac",
+        "action": "skipped",
+        "bytes": 28174987,
+        "sha256": "7d7b669a7570ba94a0c08cd92bf76abd12ae3381d9807e046f1b5773dd7d244b"
+      }
+    },
+    "snapshot_index": 1,
+    "snapshot_name": "Lenny Kravitz - Are You Gonna Go My Way",
+    "sizes": {
+      "nam": 297289,
+      "backing": 28174987,
+      "bundle": 28738274
+    },
+    "sha256": {
+      "nam": "7ee1e454dba341c886d9a06c7f9ba59599c4315a3b0311d225b157f02f83a354",
+      "backing": "7d7b669a7570ba94a0c08cd92bf76abd12ae3381d9807e046f1b5773dd7d244b",
+      "bundle": "0c77a9597f89814502b7e4f4bf2e3e1830e8fe0b80b5d2806be1aa22cc6e52be"
+    },
+    "nam_ttl": {
+      "path": "C:\\Program Files\\MOD Desktop\\plugins\\neural_amp_modeler.lv2\\neural_amp_modeler.ttl",
+      "minor_version": 2
+    },
+    "verification": {
+      "bundle": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\pedalboards\\Practice_Backing.pedalboard",
+      "title": "Practice Backing",
+      "ttl_name": "Practice_Backing.ttl",
+      "snapshot_index": 1,
+      "snapshot_name": "Lenny Kravitz - Are You Gonna Go My Way",
+      "snapshot_names": [
+        "Default",
+        "Lenny Kravitz - Are You Gonna Go My Way"
+      ],
+      "default_paths": {
+        "nam": "",
+        "audiofile": ""
+      },
+      "nam_path": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\user-files\\NAM Models\\Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam",
+      "audiofile_path": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\user-files\\Audio Tracks\\Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac",
+      "nam_ports": {
+        "input_level": 0.0,
+        "output_level": 0.0,
+        "quality_scale": 1.0
+      },
+      "audio_ports": {
+        "enabled": 0.0,
+        "volume": 100.0,
+        "host_sync": 0.0,
+        "loop_mode": 1.0
+      },
+      "audio_bypassed": true,
+      "connections": [
+        "capture_1 -> nam/input",
+        "nam/output -> playback_1",
+        "nam/output -> playback_2",
+        "audiofile/lv2_audio_out_1 -> playback_1",
+        "audiofile/lv2_audio_out_2 -> playback_2"
+      ],
+      "addressings_json_keys": [
+        "/bpm"
+      ]
+    },
+    "live": {
+      "available": true,
+      "url": "http://127.0.0.1:18181",
+      "board_title": "Practice Backing",
+      "board_broken": false,
+      "board_bundle": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\pedalboards\\Practice_Backing.pedalboard\\",
+      "snapshot_index": 1,
+      "snapshot_name": "Lenny Kravitz - Are You Gonna Go My Way",
+      "snapshot_load": true,
+      "nam_patch_echo": "patch_set /graph/nam 1 http://github.com/mikeoliphant/neural-amp-modeler-lv2#model p C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\user-files\\NAM Models\\Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam",
+      "audio_patch_echo": "patch_set /graph/audiofile 1 http://kxstudio.sf.net/carla/file/audio p C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\user-files\\Audio Tracks\\Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac",
+      "audio_length": 215.353,
+      "audio_channels": 2,
+      "nam_target": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\user-files\\NAM Models\\Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam",
+      "audio_target": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\user-files\\Audio Tracks\\Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac"
+    },
+    "updated_utc": "2026-12-23T17:50:39Z"
+  }
+}

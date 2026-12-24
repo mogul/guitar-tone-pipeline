@@ -1,0 +1,4 @@
+board=When I Come Around
+bundle=/home/pistomp/data/.pedalboards/When_I_Come_Arou.pedalboard
+model_on_board=A1 fallback: Green Day - When I Come Around (Tone3000 44209 233028).nam
+model_a2_after_update=Green Day - When I Come Around (Tone3000 96546 807422).nam

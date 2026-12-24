@@ -1,0 +1,7 @@
+# Local audio, captures, backups and runtime output stay out of the repository.
+songs/**/stems/
+songs/**/backing/
+songs/**/tone/**/*.nam
+backups/
+__pycache__/
+*.pyc

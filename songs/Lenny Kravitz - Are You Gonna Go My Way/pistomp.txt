@@ -1,0 +1,4 @@
+board=Are You Gonna Go My Way
+bundle=/home/pistomp/data/.pedalboards/Are_You_Gonna_Go.pedalboard
+model_on_board=A1 fallback: Lenny Kravitz - Are You Gonna Go My Way (Tone3000 64049 110867).nam
+model_a2_after_update=Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam
