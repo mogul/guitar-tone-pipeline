@@ -1,13 +1,14 @@
 # Guitar practice and Pi-Stomp tone pipeline
 
-A repeatable, $0, no-subscription route from an assigned song to a six-stem StemDeck practice session, a Tone3000 NAM capture and a footswitch-toggled backing track on the Pi-Stomp v3, with a parallel practice station in MOD Desktop 0.14.4 on the PC. Helper version 0.25.0.
+A repeatable, $0, no-subscription route from an assigned song to a six-stem StemDeck practice session, a Tone3000 NAM capture and a footswitch-toggled backing track on the Pi-Stomp v3, with a parallel practice station in MOD Desktop 0.14.4 on the PC. Helper version 0.27.0.
 
 ## What is installed
 
 | Piece | Where | Notes |
 | --- | --- | --- |
 | StemDeck v0.23.0 | `C:\StemDeck\StemDeck.exe` | Portable app; no installer exists. Keeps its library, models and settings inside `C:\StemDeck\data`. Local API at `http://127.0.0.1:8000`. |
-| Pipeline helper v0.25.0 | `C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py` | Python 3 standard library only. `lookup`, `search`, `add`, the backing workflow stages `split`, `sections`, `backing`, `deploy`, `desktop` and `practice`, and `section` for Audio File Plus jumps and A/B loops. |
+| Pipeline helper v0.27.0 | `C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py` | Python 3 standard library only. `lookup`, `search`, `add`, the backing workflow stages `split`, `sections`, `backing`, `rehearsal`, `deploy`, `desktop` and `practice`, `youtube` for one-command URL import with fresh cookies, and `section` for Audio File Plus jumps and A/B loops. |
+| StemDeck YouTube cookies | `C:\StemDeck\data\cookies.txt` | Netscape cookies file refreshed from Firefox profile `firefox:Bret Mogilefsky`; StemDeck's Experimental `YouTube cookies` setting (`cookies_file`) points to it. Previous file is backed up as `cookies.txt.bak`. Keep both out of git, logs and evidence. |
 | Song folders | `C:\Users\bmogi\Music\GuitarPipeline\Songs\<Artist - Title>\` | `stems\`, `tone\`, `tone\alternates\`, `tone-notes.md`, `pistomp.txt`; workflow state in `practice.json`, tables in `sections.txt`, manual sections in `sections.json`, exported audio in `backing\`. |
 | Pi-Stomp boards | `http://pistomp.local/` | Generic `Practice Backing` board (NAM 2.0 + Audio File Plus 4.2) with one snapshot per song; the older per-song boards remain on stock Audio File v150.22 as fallback, and both Audio File bundles stay installed side by side. |
 | MOD Desktop 0.14.4 | `C:\Program Files\MOD Desktop\` | Windows PC practice station with NAM 2.3 and Audio File 160 (Carla). Data, user files and user pedalboards live under the Windows Documents folder's `MOD Desktop` folder; on this PC Documents is OneDrive-redirected, so the live folder is `C:\Users\bmogi\OneDrive\Documents\MOD Desktop`. Web GUI at `http://127.0.0.1:18181`; its user files are `...\user-files\NAM Models` and `...\user-files\Audio Tracks`. |
@@ -25,6 +26,34 @@ yt-dlp -f "bestaudio[ext=m4a]/bestaudio" -o "source.%(ext)s" "PASTE_SONG_URL"
 ```
 
 Put `source.m4a` in the song folder and import it in StemDeck. StemDeck reads MP3, WAV, FLAC, OGG, Opus, M4A and MP4. StemDeck's own online search (Settings, Experimental) can also import a link.
+
+#### One-command YouTube import with fresh cookies
+
+StemDeck's Experimental `Online search and link import` setting lets StemDeck import a YouTube URL directly, and its `YouTube cookies` setting accepts a Netscape cookies.txt path. On this PC that path is `C:\StemDeck\data\cookies.txt` (the file must stay inside StemDeck's `data` folder); the previous file is backed up as `C:\StemDeck\data\cookies.txt.bak` before every refresh. Neither file belongs in the workspace, git or the public repo, and cookie contents are never printed to logs or evidence.
+
+Run the whole workflow with just the URL and the song name:
+
+```
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" "PASTE_SONG_URL" "Artist - Title"
+```
+
+The explicit subcommand form is equivalent and also accepts options:
+
+```
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" youtube "PASTE_SONG_URL" "Artist - Title"
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" youtube "PASTE_SONG_URL" "Artist - Title" --dry-run
+```
+
+What `youtube` does, in order:
+
+1. Reads StemDeck's `GET /api/settings`. The cookies path is `--cookies` if given, else StemDeck's saved `cookies_file`, else `C:\StemDeck\data\cookies.txt`.
+2. Refreshes that file from the Firefox profile (default `firefox:Bret Mogilefsky`, override with `--browser`). The helper resolves a Firefox Profile Group display name through Firefox's `Profile Groups\*.sqlite` database to the profile folder (`...\Profiles\6qxq1l9n.default-release`) and runs `yt-dlp --cookies-from-browser "firefox:<profile folder>" --cookies "<cookies.txt>" --simulate --skip-download` with a local `data:` URL so only the cookie jar is written. Firefox must be logged into YouTube; the helper checks the refreshed file has youtube.com cookies and replaces it atomically after backing up the old one.
+3. Points StemDeck's Experimental `YouTube cookies` setting at the refreshed file with `POST /api/settings` (`cookies_file`) when it differs, then verifies the setting was saved.
+4. Creates the song folder (`Artist - Title`) with `tone\`, `tone\alternates\` and `stems\` if it does not exist yet.
+5. Submits the URL to StemDeck (`POST /api/jobs`) and waits for separation, recording the job in `practice.json` and reusing a recorded active or done job on reruns.
+6. Continues the existing pipeline stages: `sections` (skipped when `sections.txt` is absent or with `--skip-sections`), `backing` (no-guitar FLAC), and `deploy` to the Pi-Stomp. Tone captures from `add` must exist before `deploy`.
+
+Verified on 2026-12-24: the refreshed `C:\StemDeck\data\cookies.txt` from `firefox:Bret Mogilefsky` let `yt-dlp` resolve and download the 179.8 s Opus audio for `https://www.youtube.com/watch?v=i8dh9gDzmz8` (2,851,325 bytes), the URL whose earlier StemDeck imports failed with `HTTP Error 403: Forbidden`; StemDeck's `cookies_file` now reads `C:\StemDeck\data\cookies.txt`.
 
 ### 2. Separate and practice in StemDeck
 
@@ -67,7 +96,7 @@ python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" add "Artis
 
 This creates the song folders, downloads the `.nam` files, and writes `tone-notes.md` and `pistomp.txt`.
 
-### 5. Backing track, sections and per-song snapshot (helper v0.25.0)
+### 5. Backing track, sections and per-song snapshot (helper v0.27.0)
 
 Put the song's split audio in StemDeck first, or keep an existing done StemDeck job. The helper records the job and all later state in the song folder's `practice.json`. Every stage accepts `--dry-run` and prints its plan without changing StemDeck, the Pi-Stomp or `practice.json`.
 
@@ -91,6 +120,7 @@ python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" split "Art
 python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" sections "Artist - Title" --table sections.txt
 python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" backing "Artist - Title" --format flac
 python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" deploy "Artist - Title"
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" rehearsal "Artist - Title" --section "Chorus x6"
 ```
 
 - `split` uploads local audio or submits a URL to StemDeck, polls `GET /api/jobs/{id}` and records the job id. A recorded job that is active is resumed; a recorded done job is reused. Cancel only with `--cancel`. A recorded failed job is replaced only when you pass a new `--audio` or `--url`.
@@ -249,6 +279,130 @@ The pre-install backup is `C:\Users\bmogi\Music\GuitarPipeline\backups\pistomp-p
 2. Optionally remove `/home/pistomp/.lv2/audiofile-plus.lv2` through MOD File Manager at `http://pistomp.local:8081/`; leaving it installed is harmless because the stock bundle and all older boards remain untouched and only boards explicitly using `urn:danmigdev:audiofile-plus` reference it.
 3. Recheck `http://pistomp.local/effect/list` and load a stock board; do not use the `section` command until the board is back on Audio File Plus.
 
+## Patch mod-host for CV mappings, CPU monitoring and reboot
+
+Stock `mod-host-pistomp` 0.10.6-10 segfaults when MOD-UI maps a plugin CV output onto a control parameter. In `effects_cv_map` (`src/effects.c`) only the `mod-spi2jack:` and `mod-jack2spi:` source ports skip the `jack_get_property` metadata call; mod-host's own `effect_<id>:<symbol>` CV ports fall through to it, and the JACK2 call segfaults for an internal effect port with no range metadata. The POST to `/effect/parameter/address/...` closes the connection, mod-host exits on SIGSEGV, MOD-UI restarts into `pistomp-recovery` for about 10 s and the current board changes to `AmpBud`. Upstream issue `mod-audio/mod-host#88` was reported fixed by rebuilding against newer jack2 libraries, an older Blokas patch that reordered this lookup still crashed inside `libjack.so.0` for a 2026 reporter on aarch64, and TreeFallSound's master still sends `effect_` ports to `jack_get_property`.
+
+`mod-host-cv-fix/mod-host-cv-fix.patch` adds an `effect_` branch ahead of the metadata lookup in `effects_cv_map`: it parses `effect_<id>:<symbol>`, finds the source effect's matching output CV port, copies its min/max values and keeps the `HINT_CV_MOD`/`HINT_CV_RANGES` flags. `mod-host-cpu-monitor.patch` ports TreeFallSound's `monitor-cpu-load` branch (`monitor_cpu_load` command and `cpu_monitor <instance> <load>` feedback) to the same source: each monitored plugin's `run` is timed and a new peak is posted to the feedback socket, reset on every output data ready; MOD-UI's `/cpu_monitor/1` and `/cpu_monitor/0` endpoints relay those readings to websocket clients as `plugin_cpu_load <instance> <percent>`. `mod-host-cv-fix/` builds the device's own source commit (`TreeFallSound/mod-host` `45abf7a0`, upstream commit of `mod-host-pistomp` 0.10.6-10) with both patches and packages it as `0.10.6-10+cvfix2` using a Debian trixie arm64 cross container matching pi-Stomp OS 3.4.2's libraries.
+
+Pi-Stomp's `mod-ui` 3.1-1 also lacks the `hmi-reset` binary its stock `/system/exechange` reboot handler runs before scheduling `reboot`; the missing executable raises `FileNotFoundError` and the POST returns HTTP 500 without rebooting. The installer writes `/usr/bin/hmi-reset` as a shim that queues `sudo -n systemctl reboot --no-block`; the `pistomp` user has passwordless sudo and mod-ui otherwise runs unprivileged, so this also supplies the privilege the bare `reboot` call lacks.
+
+### Build the package and installer bundle
+
+Requirements: podman or docker, curl and sha256sum. `build.sh` downloads the pinned sources into `mod-host-cv-fix/build/cache` (each is checksum-verified), builds `mod-host`, `mod-host.so`, `fake-input.so` and `mod-monitor.so` in a Debian trixie arm64 container, repacks the stock .deb, and packs the one-shot installer bundle:
+
+```
+bash mod-host-cv-fix/build.sh
+```
+
+Outputs in `mod-host-cv-fix/build/out/`:
+
+- `mod-host-pistomp_0.10.6-10+cvfix2_arm64.deb` — stock packaging with the rebuilt binaries and an added changelog entry.
+- `modhost-installer.lv2.tar.gz` — one-shot LV2 plugin `urn:mogul:modhost-cvfix-installer` carrying the .deb and `installer/install.sh`. MOD-UI's plugin upload (`/effect/install/`) is the only file route to the Pi-Stomp without an SSH password, and mod-host loads installed LV2 binaries as user `pistomp`, which has passwordless sudo.
+
+Pinned inputs in `build.sh`:
+
+| Item | Value |
+| --- | --- |
+| `TreeFallSound/mod-host` commit | `45abf7a031019b8fb164fc46530e2b871df40cea` (tarball SHA-256 `1615dd2e1761f7fd5c1f9c5d0e3d23944bee2f416faa1dc013574168fbf0823d`) |
+| `hylia_1.0-2_arm64.deb` | SHA-256 `8953bbba444184d78a325ed090f297869b1a145fa88c138b2a909e526987b24e` |
+| stock `mod-host-pistomp_0.10.6-10_arm64.deb` | SHA-256 `97a72f36208939399cedd20085837a9001bd3b83e480baad3310ddd13088182c` |
+
+### Install without SSH
+
+```
+python mod-host-cv-fix/deploy.py --host pistomp.local
+```
+
+`deploy.py` records the current board, uploads the installer bundle to MOD-UI, triggers `urn:mogul:modhost-cvfix-installer` through `/effect/add//graph/installer`, polls the MOD file manager (`http://pistomp.local:8081/download/file/modhost-cvfix-install.log`) until the installer reports `done`, restores the board if it changed, checks the installer bundle is gone from `/effect/list`, and removes its two log files.
+
+`installer/install.sh` runs as root through `sudo systemd-run --unit=modhost-cvfix`, so the mod-host restart does not kill it. It runs `dpkg -i`, installs the `/usr/bin/hmi-reset` shim if it does not exist, removes `/home/pistomp/.lv2/modhost-installer.lv2` before the next mod-ui scan, stops `mod-ui.service`, restarts `mod-host.service`, waits for mod-host to be active and then starts `mod-ui.service`. It records package-before/after, `/usr/bin/mod-host` and `/usr/bin/hmi-reset` SHA-256 values and service states in the log. Do not `systemctl restart mod-ui` while its `ExecStartPost` is still waiting for port 80: killing that start job marks mod-ui failed and triggers `OnFailure=pistomp-recovery`, which stops mod-host and mod-ui and puts the recovery menu on screen.
+
+### Verify live
+
+```
+cd guitar-tone-pipeline
+python -m unittest -v test_modhost_cv.py
+python -m unittest -v test_pistomp_endpoints.py
+```
+
+`test_modhost_cv.py` resets the current board, adds Stem Cycler and two Audio File Plus instances, registers plugin CV ports, maps three CV sources onto Audio File Plus control ports, checks each POST returns `true`, that MOD-UI stays reachable and reports each `cv_map ... = 0` line on a fresh websocket, that an unregistered CV source returns `false` without a crash, that clearing each mapping returns `true`, and restores the original board, board count and effect count.
+
+`test_pistomp_endpoints.py` adds Stem Cycler, enables `/cpu_monitor/1`, checks MOD-UI returns `true` and sends `plugin_cpu_load <instance> <percent>` messages, turns the monitor off, then POSTs `/system/exechange` with `type=command&cmd=reboot`, checks HTTP 200 `true`, waits for the Pi-Stomp to go offline and return with a reset uptime, and confirms the board list and effect count survive the reboot.
+
+Live result on 2026-12-24 with `mod-host-pistomp` `0.10.6-10+cvfix2` (`/usr/bin/mod-host` SHA-256 `d6343d2336548ea0236e1e49e2def5a8772c1b8ee88a6cb43fa1e02eeb7a92e6`, `/usr/bin/hmi-reset` SHA-256 `8771ab6b9da81fe4cb18c8346ac4d06b617e12b2414242041064971951e7d558`):
+
+- `test_pistomp_endpoints.py` passed: `/cpu_monitor/1` returned `true`, `plugin_cpu_load` messages arrived over the websocket, `/cpu_monitor/0` returned `true`, and `/system/exechange` reboot returned HTTP 200 `true`, the Pi-Stomp went offline and returned with a reset uptime (reboot test 23.0 s).
+- `test_modhost_cv.py` passed again with the combined package: all three CV mappings, the unregistered source refusal and clearing behaved as before and the board, board count and effect count were restored.
+- Earlier `test_modhost_cv.py` result with `0.10.6-10+cvfix1` (`/usr/bin/mod-host` SHA-256 `1cfc4f5d6d76cbd1370718024e91acc972ca93820cc2e8152e52ac99b537a67c`):
+
+- Stem Cycler Seek to Audio File Plus Volume: POST returned HTTP 200 `true`; a fresh MOD-UI websocket reported `cv_map /graph/drums volume /cv/graph/cycler/seek 0.000000 100.000000 Seek = 0`.
+- Stem Cycler Gate Bass to Audio File Plus Seek: POST returned HTTP 200 `true`; the websocket reported `cv_map /graph/drums seek /cv/graph/cycler/gate_bass 0.000000 100.000000 Gate_Bass = 0`.
+- Audio File Plus Play status to Audio File Plus Volume: POST returned HTTP 200 `true`; the websocket reported `cv_map /graph/bass volume /cv/graph/drums/lv2_cv_out_1 0.000000 100.000000 Play_status = 0`.
+- The unregistered source `/cv/graph/ghost/nope` returned HTTP 200 `false` and produced no `cv_map`; clearing all three mappings returned HTTP 200 `true` and left the websocket `cv_map` list empty. `/system/info` answered every check (12 of 12 over 5 s and after each POST), the board was restored to `When_I_Come_Arou.pedalboard`, and the 26 boards and 685 effects were unchanged. `python -m unittest -v test_modhost_cv.py` passed (1 test, 12.958 s).
+
+Before-state captured the same day with stock `0.10.6-10`: POST `/effect/parameter/address//graph/drums/volume` for `/cv/graph/cycler/seek` closed the connection after 3.9 s, `/system/info` was unreachable for 10.4 s while `pistomp-recovery` took over, the current board became `AmpBud.pedalboard`, and loading `When_I_Come_Arou.pedalboard` restored it afterwards.
+
+### Rollback
+
+The stock package is `mod-host-pistomp_0.10.6-10_arm64.deb` (SHA-256 `97a72f36208939399cedd20085837a9001bd3b83e480baad3310ddd13088182c`). On a shell on the Pi-Stomp, run `sudo dpkg -i` with that .deb, remove `/usr/bin/hmi-reset`, restart `mod-host.service`, wait for it to be active, then start `mod-ui.service`; without SSH, put the stock .deb into the `modhost-installer.lv2` bundle instead of `0.10.6-10+cvfix2` and upload it through the same MOD-UI route. The mod-host package is not part of the HTTP board/user-files backup; rollback is the stock .deb, while the saved boards and user files stay untouched.
+
+## Rehearsal Backing board
+
+The `Rehearsal Backing` board fills in for a missing band member with the drums, bass and vocals stems from the song's StemDeck job. Footswitch D steps through the eight stem mixes in binary count-down order. Everything on this board uses rehearsing names: the board is `Rehearsal Backing`, snapshots are `Rehearsal - <song>` and `Rehearsal - <song> - <section>`, and the helper stage is `rehearsal`.
+
+### Build and deploy the rehearsal sets
+
+```
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" rehearsal "Artist - Title"
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" rehearsal "Artist - Title" --section "Chorus x6"
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" rehearsal "Artist - Title" --rollback
+python "C:\Users\bmogi\Music\GuitarPipeline\tools\guitar_pipeline.py" rehearsal "Artist - Title" --dry-run
+```
+
+- `rehearsal` reads the job id from `practice.json` (or `--job`) and exports `drums`, `bass` and `vocals` one at a time from StemDeck with `GET /api/jobs/{id}/mixdown.flac?stems=<stem>&gains=1`. It rejects a missing or empty stem, a non-FLAC response, a non-FLAC destination and any sample-rate, channel-count or frame-count mismatch between the three stems; it never resamples or pads. Exports go under `rehearsal\source\<song> - <stem>.flac` and are reused while the job id, byte size and SHA-256 match.
+- The count-in comes from the StemDeck beat grid at `GET /api/jobs/{id}/beats`, never the job bpm. The lead-in is one full bar taken from the grid: for the whole song, the first full bar after any pickup; for a picked section, the grid bar at the section start. Bar length and beat times use the recorded `beats` list and the active `beats_per_bar` region, so irregular meters shorten or lengthen the bar. The generated click is 16-bit stereo at the stems' sample rate, places one 45 ms sine ping on each grid beat with the first beat accented (1760 Hz, louder) and the rest lower (1175 Hz), and is silent everywhere else.
+- Every set starts with a 0.25 s (11,025 frames at 44.1 kHz) silent guard, then the one-bar lead-in, then the music. All four files (`drums`, `bass`, `vocals`, `click`) are stereo FLAC with the same sample rate and exactly the same total frame count. The stems are silent through the guard and lead-in; the click is silent outside the lead-in. For a section set the music is exactly the section's start-to-end frames from the decoded stems.
+- Loop End is 100%; Loop Start is `(guard + lead-in) / total * 100` rounded to 9 decimals, identical for all four players. With Loop Mode on and Keep Loop On Track 0, the first start plays the guard, the count-in bar and the music, and every later wrap returns straight to the music start: count-in sounds on the first start only. A section set loops the section music with the same first-start-only count-in rule (the captain's answers: generated click, first start only, count-in before each picked section).
+- `practice.json` records under `rehearsal`: the count-in choices, per-stem exports (path, bytes, SHA-256, frames, rate, channels, bits), each set (`whole` or `section:<name>`) with snapshot name, bar start/meter/start time/length, click offsets, guard/lead-in/music/total frames, shared loop percentages, and each output file's path, bytes, SHA-256, frames, sample rate, channels and bits. Re-running reuses matching files and sets.
+- `--section NAME` builds an extra matched set for that section from `sections.json` (default in the song folder) and its own snapshot; repeat `--section` for more sections. `--cycler-bundle` supplies a prebuilt Stem Cycler archive, `--ffmpeg`/`--ffprobe` override tool discovery (the helper also finds them in `C:\StemDeck\data\ffmpeg`), and `--dry-run` prints the plan without exporting or writing.
+
+For Are You Gonna Go My Way (`b00ad1446e4c`, 44.1 kHz stereo): the three stems are 9,497,089 frames (215.353492 s). The whole-song bar is bar 1 (beat 5, 4/4, 1.922720 s), giving guard 11,025 + lead-in 84,792 + music 9,497,089 = 9,592,906 frames with Loop Start 0.998831845% and Loop End 100%. The `Chorus x6` section (62.773-74.241 s) uses bar 33 (beat 133, 4/4, 1.862646 s), giving guard 11,025 + lead-in 82,143 + music 505,739 = 598,907 frames with Loop Start 15.556338463% and Loop End 100%.
+
+### Rehearsal Backing board
+
+- Plugins: Neural Amp Modeler 2.0 (`nam`), four Audio File Plus 4.2 instances at `/graph/drums`, `/graph/bass`, `/graph/vocals` and `/graph/click`, and Stem Cycler (`urn:mogul:stem-cycler`) at `/graph/cycler`. The stock Audio File plugin is not used on this board.
+- Wiring: `capture_1` -> `nam/input`; `nam/output` -> `playback_1` and `playback_2`; each of the four players' `lv2_audio_out_1` -> `playback_1` and `lv2_audio_out_2` -> `playback_2`. Click is mixed on top of the stems and stays at Volume 100 whenever a playing state is active.
+- Each Audio File Plus player snapshot stores `host_sync` 0, `loop_mode` 1, `quad_channels` 0, `keep_loop_on_track` 0, `volume` 100, `seek` 100, and the set's shared Loop Start and Loop End; the snapshot captures the state-000 parked values (Seek 100% while silent; the first playing state's Seek 0 V returns it to 0%). In the normal Enabled CV mode the snapshot stores `bypassed: false` and MOD-UI's designated Enabled port at `enabled` 1.0; MOD-UI snapshot load skips that designated port and derives it from `bypassed`, while the run CV map drives Enabled to 0 at runtime in state 000. In the `:bypass` fallback the snapshot stores `bypassed: true` and `enabled` 0.0. The NAM snapshot stores the chosen capture path and keeps the `Default` snapshot's input/output levels.
+- Stem Cycler state 0 (000) outputs Run 0 V, Seek 10 V and all gates 10 V. Playing states 1-7 output Run 10 V and Seek 0 V, and set each gate to 10 V when its stem bit is on and 0 V when off, ramping over about 15 ms. Bits read bass (MSB), drums, vocals (LSB):
+
+| State | bass drums vocals | Player volumes (every player) |
+| --- | --- | --- |
+| 0 | 000 | all four Volume 100, Enabled 0, Seek 100 |
+| 1 | 111 | bass, drums, vocals (+ click) at 100; Seek 0 |
+| 2 | 110 | bass, drums (+ click) at 100; vocals 0, click 100; Seek 0 |
+| 3 | 101 | bass, vocals (+ click) at 100; drums 0, click 100; Seek 0 |
+| 4 | 100 | bass (+ click) at 100; drums and vocals 0; Seek 0 |
+| 5 | 011 | drums, vocals (+ click) at 100; bass 0; Seek 0 |
+| 6 | 010 | drums (+ click) at 100; bass and vocals 0; Seek 0 |
+| 7 | 001 | vocals (+ click) at 100; bass and drums 0; Seek 0 |
+
+| CV source | Target | Range | Operational mode |
+| --- | --- | --- | --- |
+| `run` | `enabled` on drums, bass, vocals, click | 0-1 | `=` |
+| `run` (fallback when Enabled refuses CV) | `:bypass` on drums, bass, vocals, click | 0-1 | `=` |
+| `seek` | `seek` on drums, bass, vocals, click | 0-100 | `=` |
+| `gate_bass` | `volume` on bass | 0-100 | `=` |
+| `gate_drums` | `volume` on drums | 0-100 | `=` |
+| `gate_vocals` | `volume` on vocals | 0-100 | `=` |
+
+- CV mappings are registered through `POST /pedalboard/cv_addressing_plugin_port/add` for each `/cv/graph/cycler/<port>` and mapped with `/effect/parameter/address/...`, so MOD-UI saves them in `addressings.json` under `{ "name": ..., "addrs": [...] }`. Footswitch D is bound to Stem Cycler `next` with the same MIDI learn as `Practice Backing` (MIDI channel 14 stored as 13, CC 63; alternating press values 127/0 give one new edge per click). If MOD-UI refuses the run map to a player's `enabled` port, the stage clears any partial enabled run map and maps run CV to all four players' `:bypass` ports instead, keeping the seek and gate maps; mod-host inverts bypass CV values, so 0 V bypasses and 10 V plays. Snapshots in that fallback mode store `bypassed: true`, and `practice.json` records `cv_mode: "bypass"` (normal deploys record `cv_mode: "enabled"`).
+- Each snapshot stores `next` 0.5 (neutral) and a fresh integer `tag` in 1-127. Loading a snapshot changes the cycler's tag, which resets it to state 000 and ignores an edge in the same block, so the backing always starts silent and the first footswitch press begins 111 with all stems and click.
+- The stage saves a fresh Pi-Stomp backup before touching the board, writes `Rehearsal Backing` with `pedalboard/save`, packs and verifies the bundle (`snapshots.json`, `addressings.json`, main TTL wiring, four Audio File Plus instances, Stem Cycler, no stock Audio File, exactly one `cycler/next` MIDI binding, all CV maps, no forbidden stem-backing wording), and restores the previously current board. On any failure during the deploy it removes a newly created board and restores the previous current board. Snapshot names use only rehearsing wording.
+- Rollback: `rehearsal "Artist - Title" --rollback` loads the board recorded as `current_before` in the last deploy (`--rollback-board <bundle>` overrides) and checks that it is current; this restores the previous current board without deleting `Rehearsal Backing` or its snapshots. To return the device to its pre-board state, restore the fresh backup recorded in `practice.json` (`rehearsal.deploy.backup.dir`).
+- Stem Cycler installation: if `/effect/get?uri=urn:mogul:stem-cycler` does not report a valid binary, the stage builds `stem-cycler.lv2/build/stem-cycler.lv2.tar.gz` with `stem-cycler.lv2/build-aarch64.sh` (podman or docker bookworm container with the aarch64 cross compiler and LV2 headers; `--cycler-bundle` skips the build) and installs it with `POST /effect/install/` (`application/gzip`). The aarch64 archive contains only `stem-cycler.lv2/` with `manifest.ttl`, `stem-cycler.ttl` and `stem-cycler.so`.
+- Live check after deploy (about five minutes with the reboot and CPU-load checks): `python test_rehearsal_live.py --modes board,states,sync,section,reboot,cpu-load --out rehearsal-live.json` checks the saved bundle and backup, all eight states in order under alternating footswitch D CC 63 channel 14 values, whole-song positions/sync across a real wrap, a muted-stem sample, the section snapshot's reset, guard/lead-in and wrap, persistence of the board, plugins, snapshot and MIDI binding across a Pi-Stomp reboot, and four-file streamed playback while MOD-UI CPU monitoring reports plugin load. `--modes all` runs those six checks. `--modes board-rollback` checks the rollback result after running `rehearsal --rollback`; keep it out of a pre-rollback run. The script restores the Pi-Stomp MIDI device list and previous current board. The observer websocket echoes every MOD-UI `data_ready <counter>` message back so `plugin_cpu_load` meter traffic keeps flowing during playback; after a Pi-Stomp reboot the check re-loads the board with TouchOSC enabled and retries the footswitch press with a board reload because the first post-boot presses can be lost; on Windows pass `--pistomp` with the Pi-Stomp's IPv4 address to avoid an IPv6 `flowinfo` error during reboot polling.
+
 ## Back up and update the Pi-Stomp
 
 ### Back up the custom boards without SSH
@@ -302,11 +456,14 @@ These are the HTTP and WebSocket calls that the manual steps above use; useful f
 - `Songs\Green Day - When I Come Around\` with the chosen A2 capture (Tone3000 96546 model 807422, Marshall 1959BJA DOOKIE Guitar Tone) and three Green Day A2 alternates, plus A1 fallbacks under `tone\A1\`. Pi-Stomp board `When I Come Around` (bundle `When_I_Come_Arou.pedalboard`) is saved with the chosen A2 capture selected; A1 fallbacks stay uploaded under `NAM Models`.
 - All A2 and A1 captures for both songs are uploaded to the Pi-Stomp `NAM Models` folder.
 - Pi-Stomp updated from v3.0.3 to pi-Stomp OS 3.3.3 (reflash) and then to OS 3.4.2 through the recovery menu (System Menu > Updates and Recovery on 3.3.3, Recovery tile on 3.4.2, then Updates > Update all), restored from `C:\Users\bmogi\Music\GuitarPipeline\backups\pistomp-v3.0.3\` (9 custom boards, all user files, both DI recordings, four banks). Verified on 2026-12-22 on OS 3.4.2: the 9 custom boards, 4 banks, all 15 top-level NAM Models files and both boards' chosen A2 captures are intact. The device boots on factory board `AmpBud` until a board is chosen; select `Are You Gonna Go My Way` or a bank on the screen.
+- StemDeck's Experimental online sources are on, and its `cookies_file` setting now points to `C:\StemDeck\data\cookies.txt`, refreshed from Firefox profile `firefox:Bret Mogilefsky` (`C:\StemDeck\data\cookies.txt.bak` keeps the previous file). The refreshed file was verified on 2026-12-24 against `https://www.youtube.com/watch?v=i8dh9gDzmz8`, where earlier StemDeck imports got `HTTP Error 403: Forbidden`; the file and its backup stay out of git, logs and evidence.
 - StemDeck v0.23.0 is installed with FFmpeg, CUDA torch and the six-stem models (`demucs_model: htdemucs_6s`, `demucs_device: cuda`). Existing done job `b00ad1446e4c` is Are You Gonna Go My Way (460 beats, 125 bar starts with a 5-beat pickup and a partial final bar); its 10 saved auto sections total 114 measures and do not reconcile with the grid, so no PATCH was sent to preserve them until a corrected `sections.txt` table is pasted.
-- Generic Pi-Stomp board `Practice Backing` (bundle `/home/pistomp/data/.pedalboards/Practice_Backing.pedalboard`) is saved with NAM 2.0 and Audio File Plus 4.2 (`urn:danmigdev:audiofile-plus`) wired and footswitch D (MIDI channel 14, CC 63) bound to Audio File Enabled. It has snapshots `Default` and `Lenny Kravitz - Are You Gonna Go My Way` (index 1): NAM path `Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam` with Input/Output levels 0.0, Audio File path `Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac`, Volume 100, Enabled 0 (bypassed), Host Sync 0, Loop Mode 1, Seek 0, Loop Start 0, Loop End 100, Keep Loop On Track 0. The other 25 boards (9 custom, 16 factory) are unchanged and still load (any that include Audio File use stock v150.22); all 4 banks and earlier backups are untouched. The live Pi-Stomp test suite verified bundle metadata and live load, seek jump, A/B loop wrap, and loading all 26 boards.
+- Generic Pi-Stomp board `Practice Backing` (bundle `/home/pistomp/data/.pedalboards/Practice_Backing.pedalboard`) is saved with NAM 2.0 and Audio File Plus 4.2 (`urn:danmigdev:audiofile-plus`) wired and footswitch D (MIDI channel 14, CC 63) bound to Audio File Enabled. It has snapshots `Default` and `Lenny Kravitz - Are You Gonna Go My Way` (index 1): NAM path `Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam` with Input/Output levels 0.0, Audio File path `Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac`, Volume 100, Enabled 0 (bypassed), Host Sync 0, Loop Mode 1, Seek 0, Loop Start 0, Loop End 100, Keep Loop On Track 0. The other 25 boards (9 custom, 16 factory) are unchanged and still load (any that include Audio File use stock v150.22); all 4 banks and earlier backups are untouched. The live suite `test_audiofile_plus.py` verified bundle metadata and live load, seek jump, A/B loop wrap, and loading all 26 boards.
+- Pi-Stomp board `Rehearsal Backing` (bundle `/home/pistomp/data/.pedalboards/Rehearsal_Backin.pedalboard`) is installed and listed, with NAM 2.0, four Audio File Plus 4.2 players (`drums`, `bass`, `vocals`, `click`) and Stem Cycler 1.0 (`urn:mogul:stem-cycler`). It has snapshots `Default`, `Rehearsal - Lenny Kravitz - Are You Gonna Go My Way` (index 1, tag 1) and `Rehearsal - Lenny Kravitz - Are You Gonna Go My Way - Chorus x6` (index 2, tag 4); the launch deploy saved fresh backup `C:\Users\bmogi\Music\GuitarPipeline\backups\pistomp-20261224-082742` (27 boards; `pistomp_backup.zip` SHA-256 `986ad565876ac60e238566129f6d8ef7be2f8bde376989490ceea127cd1abb09`) and recorded `current_before` `Practice_Backing.pedalboard`; the deploy restored that previous board and the rollback check left `Practice_Backing` current. The live suite `test_rehearsal_live.py` verified the bundle, snapshots, CV maps, MIDI binding, eight states, whole and section wrap sync, rollback, reboot persistence and four-file streaming under CPU monitoring on the Pi-Stomp; the `:bypass` CV fallback has host-test coverage only because the device accepts Enabled CV addressing.
 - MOD Desktop 0.14.4 is installed at `C:\Program Files\MOD Desktop` (NAM `lv2:minorVersion 2`, Audio File 160) with the Focusrite USB ASIO device chosen. The `desktop` stage staged song `Lenny Kravitz - Are You Gonna Go My Way` into `C:\Users\bmogi\OneDrive\Documents\MOD Desktop\user-files\NAM Models\` (297,289 bytes, SHA-256 `7ee1e454dba341c886d9a06c7f9ba59599c4315a3b0311d225b157f02f83a354`) and `...\Audio Tracks\` (28,174,987 bytes, SHA-256 `7d7b669a7570ba94a0c08cd92bf76abd12ae3381d9807e046f1b5773dd7d244b`), wrote `...\MOD Desktop\pedalboards\Practice_Backing.pedalboard` (SHA-256 `0c77a9597f89814502b7e4f4bf2e3e1830e8fe0b80b5d2806be1aa22cc6e52be`) and recorded the `desktop` block in the song's `practice.json`. Rerunning changed no staged file and left the Pi-Stomp boards and backups untouched. Live check on MOD Desktop: `Practice Backing` listed unbroken, snapshot loaded with non-empty NAM path echo, Audio File `length` 215.35 s and `num_channels` 2.
-- `Songs\Lenny Kravitz - Are You Gonna Go My Way\` holds `practice.json`, the exported no-guitar FLAC in `backing\` (28,174,987 bytes, SHA-256 `7d7b669a7570ba94a0c08cd92bf76abd12ae3381d9807e046f1b5773dd7d244b`), and the deployed snapshot state. The latest fresh Pi-Stomp backup is `C:\Users\bmogi\Music\GuitarPipeline\backups\pistomp-20261224-030106` (26 boards: 10 custom, 16 factory; 4 banks; 355 user files; `pistomp_backup.zip` SHA-256 `1688747c6ec1469b17f419fa0a9c7c29f3d6405f4971f858d52e9538344c82d4`). The `deploy` rerun after the Audio File Plus rebuild verified the saved song snapshot has `bypassed: true` and `enabled: 0.0`, live `length` 215.35 s and 2 channels while loading, and the footswitch D binding (`audiofile/enabled`, channel 13, CC 63).
+- `Songs\Lenny Kravitz - Are You Gonna Go My Way\` holds `practice.json`, the exported no-guitar FLAC in `backing\` (28,174,987 bytes, SHA-256 `7d7b669a7570ba94a0c08cd92bf76abd12ae3381d9807e046f1b5773dd7d244b`), and the deployed snapshot state. The Pi-Stomp backup taken before the Audio File Plus backing deploy is `C:\Users\bmogi\Music\GuitarPipeline\backups\pistomp-20261224-030106` (26 boards: 10 custom, 16 factory; 4 banks; 355 user files; `pistomp_backup.zip` SHA-256 `1688747c6ec1469b17f419fa0a9c7c29f3d6405f4971f858d52e9538344c82d4`). The `deploy` rerun after the Audio File Plus rebuild verified the saved song snapshot has `bypassed: true` and `enabled: 0.0`, live `length` 215.35 s and 2 channels while loading, and the footswitch D binding (`audiofile/enabled`, channel 13, CC 63).
 - `Songs\Green Day - When I Come Around\` has tone captures and fallback board only; no backing or `practice.json` yet.
+- Pi-Stomp `mod-host-pistomp` is rebuilt locally as `0.10.6-10+cvfix2` (from stock `0.10.6-10`) with `mod-host-cv-fix/mod-host-cv-fix.patch` and `mod-host-cpu-monitor.patch` on TreeFallSound/mod-host commit `45abf7a0`. The built package (`SHA-256 92ace301c8d5bdaa16864e131b4c0b2bbf93c3c8ad930247ebac98f81097c832`), installer bundle (`SHA-256 169b15ad23def4bdad6d9cdcbf52b10445aa54b1cb76c6517c0b5095c1522c61`) and patches are saved in `C:\Users\bmogi\Music\GuitarPipeline\backups\mod-host-pistomp-0.10.6-10+cvfix2\`; `/usr/bin/mod-host` on the device has SHA-256 `d6343d2336548ea0236e1e49e2def5a8772c1b8ee88a6cb43fa1e02eeb7a92e6`, and `/usr/bin/hmi-reset` has SHA-256 `8771ab6b9da81fe4cb18c8346ac4d06b617e12b2414242041064971951e7d558`. On 2026-12-24 `test_pistomp_endpoints.py` passed the CPU-load streaming and reboot uptime-reset checks and `test_modhost_cv.py` passed all CV mapping checks; the Rehearsal Backing live proof also passed its reboot and CPU-load checks.
 
 ## Limits
 
@@ -314,14 +471,17 @@ These are the HTTP and WebSocket calls that the manual steps above use; useful f
 - A capture, IR and EQ get close to the record, not identical. Audition alternates on the Pi-Stomp through the Headrush FRFR if the first one feels off.
 - Tone3000 capture names are user-typed and carry no guaranteed provenance.
 - Only download and separate audio you have the right to use, and do not share stems or captures.
-- Stock Audio File v150.22 repeats or pauses only the whole file. It has no timecode seek, section jump or section loop, and the helper does not bind Loop Mode to footswitch C. Audio File Plus 4.2 adds Seek, Loop Start, Loop End and Keep Loop On Track on `Practice Backing` only.
-- Audio File Plus 4.2 is installed on the Pi-Stomp only; MOD Desktop 0.14.4 keeps stock Audio File 160 and has no seek or section loop. Direct Google Docs reading, DeFormer stem splitting and new song downloads are out of scope for this workflow; paste the section table into `sections.txt` and use the local split or existing StemDeck job.
+- Stock Audio File v150.22 repeats or pauses only the whole file. It has no timecode seek, section jump or section loop, and the helper does not bind Loop Mode to footswitch C. Audio File Plus 4.2 adds Seek, Loop Start, Loop End and Keep Loop On Track on `Practice Backing` and the four players of `Rehearsal Backing` only.
+- `Rehearsal Backing` mix state is driven by Stem Cycler CV outputs; the live check injects footswitch D values through the TouchOSC MIDI loopback as a stand-in for a physical press and reads MOD-UI ports and position outputs, not the audible waveform or the physical switch hardware. The footswitch alternates 127/0 between presses, so each click is one edge. The click track is only in the `click` file and is silent during stems-only rehearsal states; it plays in every playing state (111 through 001) while all four players run. A section set is built only for the sections named with `--section`; other sections use the whole-song snapshot until rebuilt. Rollback restores the previous current board; deleting `Rehearsal Backing` or the Stem Cycler bundle is manual through MOD-UI or the recorded backup restore. The `:bypass` CV fallback path is exercised by a host test; the live check follows whichever `cv_mode` the deploy recorded, so the live Pi-Stomp only uses `:bypass` if its MOD-UI refuses Enabled CV addressing.
+- Audio File Plus 4.2 is installed on the Pi-Stomp only; MOD Desktop 0.14.4 keeps stock Audio File 160 and has no seek or section loop. Direct Google Docs reading and DeFormer stem splitting are out of scope for this workflow; paste the section table into `sections.txt`, and download new songs with the `youtube` command, the local `split` command or an existing StemDeck job.
 - `sections` never guesses boundaries: a measure count that disagrees with StemDeck's bar grid stops before PATCH and asks for a corrected table or grid.
 - MOD-UI's snapshot loader skips specially designated ports such as Audio File Enabled, so a song snapshot stores Enabled 0 with Audio File bypassed. Verify on the Pi-Stomp that switching songs leaves the backing off; the captain's footswitch press and recall check remain the field test.
 - MOD Desktop 0.14.4 is a parallel practice station, not a replacement for the Pi-Stomp, and its pedalboards stay on the PC. It has no Share button, Banks, Plugin Store or File Manager, and no footswitch on the PC: the copied MIDI binding needs a MIDI input and is untested. Copying a board back to the Pi-Stomp would need its plugin version fields rebuilt. Audio File still plays, pauses and repeats the whole file only (no seek or section jump).
 - The helper refuses to stage for MOD Desktop when its installed NAM TTL reports `lv2:minorVersion` below 2 (the old 0.0.12 NAM 1.0). MOD Desktop's user-files and user-pedalboard locations follow the Windows Documents folder, which may be OneDrive-redirected; use the helper's resolved paths or pass `--user-files` / `--pedalboards-dir` when diagnosing a custom setup.
 - The helper needs StemDeck 0.23.0 at `http://127.0.0.1:8000`, Pi-Stomp MOD-UI on port 80 and its file manager on port 8081; the `desktop` live check also uses `http://127.0.0.1:18181` when MOD Desktop is running. A saved board and a physical footswitch D press remain the final field checks; the helper verifies the saved snapshot paths, Enabled 0 and MIDI binding.
+- The `youtube` command writes the logged-in browser cookies to `C:\StemDeck\data\cookies.txt` (backing up the previous file as `cookies.txt.bak`), which StemDeck's Experimental `YouTube cookies` setting reads. Keep those cookie files private and out of git, logs, screenshots and evidence; the browser profile must already be signed in to YouTube. The helper resolves Firefox Profile Group display names through Firefox's `Profile Groups\*.sqlite` database (other browser specs pass to yt-dlp unchanged). StemDeck 0.23.0 retries a failed YouTube request with the configured cookies only after its bot-check errors, so a bare `HTTP Error 403: Forbidden` that does not mention a bot check may still require a fresh cookie export or a retry from StemDeck.
 - MOD-UI's bundle loader drops MIDI addressings on specially designated ports such as Audio File Enabled, so a saved `Practice Backing` reopened in MOD-UI loses the footswitch D binding until `deploy` repeats MIDI learn. `deploy` does that before every save; the 10-second loopback device use is restored afterward. If a deploy is interrupted mid-learn, check the Pi-Stomp MIDI device list.
 - MOD-UI's snapshot loader skips specially designated ports such as Audio File Enabled, so a song snapshot stores Enabled 0 with Audio File bypassed. Verify on the Pi-Stomp that switching songs leaves the backing off; the captain's footswitch press and recall check remain the field test.
 - Audio File Plus Seek and loop controls need Host Sync 0; `section` forces it. Seek and loop changes made through `section` are runtime cues, not snapshot data; a snapshot recall starts from the stored loop/full-track state. MIDI CC resolution is coarse (128 steps, about 1.70 s per step on the 215.353 s backing), so use `section` or snapshot recall for exact section jumps; no physical footswitch was tested for seek or A/B this round.
 - Files longer than 30 s stream through Audio File Plus's 6 s ring buffer, so a far seek may play silence until the buffer refills. The plugin was cross-built for aarch64 in a bookworm container; the Pi-Stomp's own build toolchain was not exercised. MOD-UI's `/effect/install/` has no documented uninstall endpoint, so rollback deletes the bundle through MOD File Manager if wanted or leaves it unused beside stock Audio File.
+- The plugin CV mapping, CPU monitor and reboot fixes are local device packages (`mod-host-pistomp` `0.10.6-10+cvfix2` and `/usr/bin/hmi-reset`); a pi-Stomp OS update that reinstalls or upgrades the stock `mod-host-pistomp` or `mod-ui` packages replaces `/usr/bin/mod-host` or the helper and can bring the CV mapping crash, CPU monitor false response or reboot HTTP 500 back until `mod-host-cv-fix/build.sh` and `deploy.py` are run again. Run `test_modhost_cv.py` and `test_pistomp_endpoints.py` after OS updates.

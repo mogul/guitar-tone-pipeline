@@ -1,0 +1,11 @@
+FROM docker.io/library/debian:trixie-slim
+ENV DEBIAN_FRONTEND=noninteractive
+RUN printf 'Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\nComponents: main\nArchitectures: arm64\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n\nTypes: deb\nURIs: http://deb.debian.org/debian-security\nSuites: trixie-security\nComponents: main\nArchitectures: arm64\nSigned-By: /usr/share/keyrings/debian-archive-keyring.pgp\n' > /etc/apt/sources.list.d/arm64.sources \
+ && dpkg --add-architecture arm64 \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates make pkg-config dpkg-dev file binutils patch python3-minimal \
+      gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross \
+      libjack-jackd2-dev:arm64 liblilv-dev:arm64 libserd-dev:arm64 \
+      libfftw3-dev:arm64 liblo-dev:arm64 libreadline-dev:arm64 lv2-dev:arm64 \
+ && rm -rf /var/lib/apt/lists/*

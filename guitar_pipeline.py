@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Look up a song's rig on ToneAdapt, search Tone3000 captures, add a song folder,
-and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.25.0.
+and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.27.0.
 
 Stdlib only so it runs with the Python already on the Windows PC. No account is
 used: ToneAdapt community pages and Tone3000's public capture endpoints answer
@@ -28,13 +28,23 @@ Commands:
                                               Practice Backing board for MOD Desktop.
   practice "<Artist - Title>" [--audio FILE | --url URL] [--skip-sections]
                                               Run split, sections, backing and deploy in order.
+  youtube <url> "<Artist - Title>" [--browser BROWSER[:PROFILE]] [--cookies FILE]
+                                              Refresh cookies.txt from the browser profile, point
+                                              StemDeck at it, import the URL and run the song
+                                              workflow (also accepted as just <url> "<Artist - Title>").
+  rehearsal "<Artist - Title>" [--section NAME ...] [--sections FILE]
+                                              Build and deploy the Rehearsal Backing board with four
+                                              Audio File Plus players and the Stem Cycler; --rollback
+                                              restores the previous current board.
   All workflow stages accept --dry-run; per-song state lives in practice.json.
 """
 
 import argparse
 import base64
+import configparser
 import copy
 import csv
+import glob
 import hashlib
 import html
 import http.client
@@ -45,7 +55,9 @@ import os
 import re
 import shutil
 import socket
+import sqlite3
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -329,6 +341,12 @@ PRACTICE_VERSION = 1
 DEFAULT_SONGS_DIR = os.path.join(os.path.expanduser("~"), "Music", "GuitarPipeline", "Songs")
 DEFAULT_BACKUPS_DIR = os.path.join(os.path.expanduser("~"), "Music", "GuitarPipeline", "backups")
 STEMDECK_URL = "http://127.0.0.1:8000"
+STEMDECK_DATA_DIR = os.environ.get("STEMDECK_DATA_DIR") or r"C:\StemDeck\data"
+DEFAULT_COOKIES_FILE = os.path.join(STEMDECK_DATA_DIR, "cookies.txt")
+DEFAULT_FIREFOX_PROFILE = "firefox:Bret Mogilefsky"
+# yt-dlp requires a URL even when it only exports browser cookies; a data URL
+# keeps the refresh offline and deterministic.
+YTDLP_COOKIE_EXPORT_URL = "data:text/plain,hello"
 PISTOMP_URL = "pistomp.local"
 FILE_MANAGER_PORT = 8081
 BOARD_TITLE = "Practice Backing"
@@ -346,6 +364,34 @@ AUDIOFILE_PATH_PARAM = "http://kxstudio.sf.net/carla/file/audio"
 USER_FILES = "/home/pistomp/data/user-files"
 NAM_FOLDER = "NAM Models"
 AUDIO_FOLDER = "Audio Tracks"
+REHEARSAL_BOARD_TITLE = "Rehearsal Backing"
+REHEARSAL_SNAPSHOT_PREFIX = "Rehearsal - "
+STEM_CYCLER_URI = "urn:mogul:stem-cycler"
+STEM_CYCLER_INSTANCE = "/graph/cycler"
+REHEARSAL_STEMS = ("drums", "bass", "vocals")
+REHEARSAL_PLAYERS = (
+    ("drums", "/graph/drums"),
+    ("bass", "/graph/bass"),
+    ("vocals", "/graph/vocals"),
+    ("click", "/graph/click"),
+)
+REHEARSAL_CV_MAPS = (
+    ("run", "Run", "/graph/drums", "enabled", 0.0, 1.0, 0.0),
+    ("run", "Run", "/graph/bass", "enabled", 0.0, 1.0, 0.0),
+    ("run", "Run", "/graph/vocals", "enabled", 0.0, 1.0, 0.0),
+    ("run", "Run", "/graph/click", "enabled", 0.0, 1.0, 0.0),
+    ("seek", "Seek", "/graph/drums", "seek", 0.0, 100.0, 100.0),
+    ("seek", "Seek", "/graph/bass", "seek", 0.0, 100.0, 100.0),
+    ("seek", "Seek", "/graph/vocals", "seek", 0.0, 100.0, 100.0),
+    ("seek", "Seek", "/graph/click", "seek", 0.0, 100.0, 100.0),
+    ("gate_bass", "Gate Bass", "/graph/bass", "volume", 0.0, 100.0, 100.0),
+    ("gate_drums", "Gate Drums", "/graph/drums", "volume", 0.0, 100.0, 100.0),
+    ("gate_vocals", "Gate Vocals", "/graph/vocals", "volume", 0.0, 100.0, 100.0),
+)
+REHEARSAL_COUNTIN = {"source": "generated", "repeat": "first-start", "section": "before-section"}
+GUARD_SECONDS = 0.25
+TOUCHOSC_DEVICE = "system:midi_capture_2;system:midi_playback_2"
+TOUCHOSC_PORT = 12101
 ACTIVE_JOB_STATUSES = frozenset({"queued", "downloading", "analyzing", "separating", "processing"})
 FAILED_JOB_STATUSES = frozenset({"error", "cancelled", "stopped", "unavailable"})
 SECTION_KINDS = (
@@ -463,6 +509,276 @@ def _sha256_file(path):
 
 def _stemdeck_base(args):
     return (getattr(args, "stemdeck", None) or STEMDECK_URL).rstrip("/")
+
+
+def _firefox_profile_roots():
+    roots = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        roots.append(os.path.join(appdata, "Mozilla", "Firefox"))
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        roots.append(os.path.join(
+            local, "Packages", "Mozilla.Firefox_n80bbvh6b1yt2",
+            "LocalCache", "Roaming", "Mozilla", "Firefox"))
+    home = os.path.expanduser("~")
+    roots.append(os.path.join(home, ".mozilla", "firefox"))
+    roots.append(os.path.join(home, ".config", "mozilla", "firefox"))
+    unique = []
+    seen = set()
+    for root in roots:
+        key = os.path.normcase(os.path.abspath(root))
+        if key not in seen:
+            seen.add(key)
+            unique.append(root)
+    return unique
+
+
+def _sqlite_readonly_uri(path):
+    return "file:%s?mode=ro" % urllib.parse.quote(path.replace("\\", "/"), safe="/:")
+
+
+def _firefox_profile_group_rows(db_path):
+    try:
+        con = sqlite3.connect(_sqlite_readonly_uri(db_path), uri=True)
+        try:
+            return con.execute("SELECT path, name FROM Profiles").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+
+
+def _find_firefox_profile(profile, roots=None):
+    profile = str(profile or "").strip().strip('"').strip("'")
+    if not profile:
+        return None
+    expanded = os.path.expanduser(profile)
+    if os.path.isdir(expanded):
+        if os.path.isfile(os.path.join(expanded, "cookies.sqlite")):
+            return os.path.abspath(expanded)
+    if os.path.isabs(expanded):
+        return None
+    roots = list(roots) if roots is not None else _firefox_profile_roots()
+    wanted = profile.lower()
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for rel in (profile, os.path.join("Profiles", profile)):
+            candidate = os.path.join(root, rel)
+            if os.path.isfile(os.path.join(candidate, "cookies.sqlite")):
+                return os.path.abspath(candidate)
+        ini_path = os.path.join(root, "profiles.ini")
+        if os.path.isfile(ini_path):
+            parser = configparser.ConfigParser(interpolation=None)
+            try:
+                parser.read(ini_path, encoding="utf-8")
+            except (OSError, configparser.Error):
+                parser = None
+            if parser is not None:
+                for section in parser.sections():
+                    if not section.startswith("Profile"):
+                        continue
+                    name = (parser.get(section, "Name", fallback="") or "").strip()
+                    rel_path = (parser.get(section, "Path", fallback="") or "").strip()
+                    if not rel_path:
+                        continue
+                    rel_norm = rel_path.replace("\\", os.sep).replace("/", os.sep)
+                    if wanted not in (name.lower(), os.path.basename(rel_norm).lower(), rel_norm.lower()):
+                        continue
+                    candidate = rel_norm if os.path.isabs(rel_norm) else os.path.join(root, rel_norm)
+                    if os.path.isfile(os.path.join(candidate, "cookies.sqlite")):
+                        return os.path.abspath(candidate)
+        group_dir = os.path.join(root, "Profile Groups")
+        if os.path.isdir(group_dir):
+            for db_path in sorted(glob.glob(os.path.join(group_dir, "*.sqlite"))):
+                for rel_path, name in _firefox_profile_group_rows(db_path):
+                    if not isinstance(name, str) or name.strip().lower() != wanted:
+                        continue
+                    rel_norm = str(rel_path or "").replace("\\", os.sep).replace("/", os.sep)
+                    if not rel_norm:
+                        continue
+                    candidate = rel_norm if os.path.isabs(rel_norm) else os.path.join(root, rel_norm)
+                    if os.path.isfile(os.path.join(candidate, "cookies.sqlite")):
+                        return os.path.abspath(candidate)
+    return None
+
+
+def _resolve_browser_cookie_spec(spec, roots=None):
+    browser, sep, profile = str(spec or "").partition(":")
+    if browser.strip().lower() != "firefox" or not sep or not profile.strip():
+        return spec, None
+    profile_dir = _find_firefox_profile(profile, roots=roots)
+    if not profile_dir:
+        search_roots = list(roots) if roots is not None else _firefox_profile_roots()
+        raise PipelineError(
+            "Firefox profile %r was not found under %s; pass --browser firefox:<profile directory>"
+            % (profile.strip(), ", ".join(search_roots)))
+    return "firefox:" + profile_dir, profile_dir
+
+
+def _read_cookie_file(path):
+    total = 0
+    youtube = 0
+    values = []
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.rstrip("\r\n")
+            if not line:
+                continue
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):]
+            elif line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) < 7:
+                continue
+            total += 1
+            host = parts[0].lstrip(".").lower()
+            if host == "youtube.com" or host.endswith(".youtube.com"):
+                youtube += 1
+            if len(parts[6]) >= 6:
+                values.append(parts[6])
+    return total, youtube, values
+
+
+def _redact_cookie_output(text, values=()):
+    cleaned = str(text or "")
+    for value in sorted(set(values), key=len, reverse=True):
+        if len(value) >= 6:
+            cleaned = cleaned.replace(value, "<redacted>")
+    lines = []
+    for line in cleaned.splitlines():
+        if "\t" in line or line.startswith("#HttpOnly_"):
+            lines.append("<cookie line redacted>")
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _refresh_cookies(profile_spec, cookies_path):
+    profile_spec = str(profile_spec or DEFAULT_FIREFOX_PROFILE).strip()
+    cookies_path = os.path.abspath(os.path.expanduser(str(cookies_path)))
+    resolved_spec, resolved_dir = _resolve_browser_cookie_spec(profile_spec)
+    if resolved_dir:
+        print("Firefox profile %s -> %s" % (profile_spec, resolved_dir))
+    else:
+        print("Browser profile: %s" % profile_spec)
+    parent = os.path.dirname(cookies_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp_path = os.path.join(
+        parent or ".",
+        ".%s.%s.tmp" % (os.path.basename(cookies_path) or "cookies.txt", uuid.uuid4().hex[:10]))
+    cmd = [
+        "yt-dlp",
+        "--cookies-from-browser", resolved_spec,
+        "--cookies", tmp_path,
+        "--simulate", "--skip-download", "--no-warnings", "--no-progress",
+        YTDLP_COOKIE_EXPORT_URL,
+    ]
+    values = []
+    try:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=120)
+        except FileNotFoundError:
+            raise PipelineError("yt-dlp was not found on PATH; install yt-dlp to refresh cookies")
+        except subprocess.TimeoutExpired:
+            raise PipelineError("yt-dlp timed out refreshing cookies from %s" % profile_spec)
+        output = (proc.stdout or "") + (proc.stderr or "")
+        if os.path.isfile(tmp_path):
+            try:
+                _total, _youtube, values = _read_cookie_file(tmp_path)
+            except OSError:
+                values = []
+        if proc.returncode != 0:
+            tail = _redact_cookie_output(output, values).strip()
+            if len(tail) > 500:
+                tail = tail[-500:]
+            raise PipelineError("yt-dlp could not refresh cookies from %s (exit %s)%s" % (
+                profile_spec, proc.returncode, (": " + tail) if tail else ""))
+        if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) == 0:
+            tail = _redact_cookie_output(output, values).strip()
+            if len(tail) > 500:
+                tail = tail[-500:]
+            raise PipelineError("yt-dlp wrote no cookies file for %s%s" % (
+                profile_spec, (": " + tail) if tail else ""))
+        total, youtube, values = _read_cookie_file(tmp_path)
+        if total == 0:
+            raise PipelineError("yt-dlp exported no cookies from %s" % profile_spec)
+        if youtube == 0:
+            raise PipelineError(
+                "the refreshed cookies from %s contain no youtube.com cookies; sign in to YouTube in that profile and retry"
+                % profile_spec)
+        backup_path = None
+        if os.path.isfile(cookies_path) and os.path.getsize(cookies_path) > 0:
+            backup_path = cookies_path + ".bak"
+            try:
+                shutil.copyfile(cookies_path, backup_path)
+            except OSError as e:
+                raise PipelineError("could not back up %s to %s: %s" % (cookies_path, backup_path, e))
+            print("Backed up previous cookies file to %s" % backup_path)
+        try:
+            os.replace(tmp_path, cookies_path)
+        except OSError as e:
+            raise PipelineError("could not replace cookies file %s: %s" % (cookies_path, e))
+        print("Refreshed %d cookies (%d youtube.com) into %s" % (total, youtube, cookies_path))
+        return {
+            "path": cookies_path,
+            "profile": profile_spec,
+            "resolved_profile": resolved_dir,
+            "cookies": total,
+            "youtube_cookies": youtube,
+            "bytes": os.path.getsize(cookies_path),
+            "backup": backup_path,
+        }
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _same_path(left, right):
+    if not left or not right:
+        return False
+    return os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(os.path.abspath(str(right)))
+
+
+def _get_stemdeck_settings(stemdeck, opener=None):
+    settings = _json_request(opener or _opener(), "GET", stemdeck + "/api/settings", timeout=30)
+    if not isinstance(settings, dict):
+        raise PipelineError("StemDeck settings returned %r" % (settings,))
+    return settings
+
+
+def _set_stemdeck_cookie_file(stemdeck, cookies_path, opener=None, dry_run=False):
+    opener = opener or _opener()
+    settings = _get_stemdeck_settings(stemdeck, opener)
+    configured = settings.get("cookies_file")
+    if configured and _same_path(configured, cookies_path):
+        print("StemDeck cookies_file already points to %s" % configured)
+        return configured
+    if dry_run:
+        print("dry-run: would set StemDeck cookies_file from %s to %s" % (
+            configured or "(empty)", cookies_path))
+        return configured
+    try:
+        updated = _json_request(opener, "POST", stemdeck + "/api/settings",
+                                payload={"cookies_file": cookies_path}, timeout=30)
+    except PipelineError as e:
+        raise PipelineError(
+            "StemDeck refused cookies_file %s: %s (the file must be readable inside StemDeck's data folder)"
+            % (cookies_path, e))
+    actual = updated.get("cookies_file") if isinstance(updated, dict) else None
+    if not actual or not _same_path(actual, cookies_path):
+        actual = _get_stemdeck_settings(stemdeck, opener).get("cookies_file")
+    if not actual or not _same_path(actual, cookies_path):
+        raise PipelineError("StemDeck did not persist cookies_file %s (got %r)" % (cookies_path, actual))
+    print("StemDeck cookies_file set to %s" % actual)
+    return actual
 
 
 def _pistomp_hosts(args):
@@ -1206,7 +1522,16 @@ class _WebSocket:
                 if opcode == 9:
                     self._send_frame(10, payload)
                 elif opcode == 1:
-                    self.messages.append(payload.decode("utf-8", "replace"))
+                    text = payload.decode("utf-8", "replace")
+                    self.messages.append(text)
+                    # MOD-UI holds plugin_cpu_load back from non-local clients until
+                    # each data_ready counter it sent is echoed; other clients stay
+                    # unacknowledged and lose meter traffic once playback starts.
+                    if text.startswith("data_ready "):
+                        try:
+                            self.send_text(text)
+                        except OSError:
+                            pass
                 elif opcode == 8:
                     break
         except Exception:
@@ -1288,22 +1613,72 @@ def _modui_param_set(sender, observer, port, value, timeout=8):
     raise PipelineError("MOD-UI did not confirm param_set %s %s" % (port, value))
 
 
-def _modui_learn_footswitch_d(base, observer, opener):
+def _touchosc_midi_cc(host, value, controller=63, channel=14):
+    # TouchOSC bridge /midi payload order is port id, data2 (CC value), data1
+    # (controller) and the status byte; this is the same packet the Pi-Stomp
+    # footswitch D MIDI learn uses.
+    ip = host
+    try:
+        ip = socket.gethostbyname(host)
+    except OSError:
+        pass
+    status = 0xB0 | ((int(channel) - 1) & 0x0F)
+    osc = b"/midi\x00\x00\x00" + b",m\x00\x00" + bytes([
+        0, int(value) & 0x7F, int(controller) & 0x7F, status])
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.sendto(osc, (ip, TOUCHOSC_PORT))
+    finally:
+        sock.close()
+
+
+def _enable_touchosc_midi(base, opener):
+    devices = _json_request(opener, "GET", base + "/jack/get_midi_devices", timeout=20)
+    original = list(devices.get("devsInUse") or [])
+    devlist = devices.get("devList") or []
+    if TOUCHOSC_DEVICE not in devlist:
+        raise PipelineError("MIDI device %s is not available on the Pi-Stomp" % TOUCHOSC_DEVICE)
+    changed = TOUCHOSC_DEVICE not in original
+    if changed:
+        _json_request(opener, "POST", base + "/jack/set_midi_devices", payload={
+            "devs": original + [TOUCHOSC_DEVICE],
+            "midiAggregatedMode": bool(devices.get("midiAggregatedMode", False)),
+            "midiLoopback": bool(devices.get("midiLoopback", False)),
+        }, timeout=30)
+        time.sleep(1.0)
+    return original, devices, changed
+
+
+def _restore_touchosc_midi(base, opener, original, devices, changed):
+    if not changed:
+        return
+    try:
+        _json_request(opener, "POST", base + "/jack/set_midi_devices", payload={
+            "devs": original,
+            "midiAggregatedMode": bool(devices.get("midiAggregatedMode", False)),
+            "midiLoopback": bool(devices.get("midiLoopback", False)),
+        }, timeout=30)
+    except PipelineError as e:
+        print("Warning: could not restore MIDI devices: %s" % e)
+    time.sleep(0.5)
+
+
+def _modui_learn_footswitch_d(base, observer, opener, instance=AUDIOFILE_INSTANCE,
+                              port="enabled", label="Enabled", value=1.0):
     # Loading a saved bundle drops addressings on specially designated ports such
     # as Audio File Enabled, so deploy repeats the same MIDI-learn used to create
     # the board before saving it again.
     devices = _json_request(opener, "GET", base + "/jack/get_midi_devices", timeout=20)
     original = list(devices.get("devsInUse") or [])
     devlist = devices.get("devList") or []
-    touch = "system:midi_capture_2;system:midi_playback_2"
-    if touch not in devlist:
-        raise PipelineError("MIDI learn device %s is not available on the Pi-Stomp" % touch)
-    changed = touch not in original
+    if TOUCHOSC_DEVICE not in devlist:
+        raise PipelineError("MIDI learn device %s is not available on the Pi-Stomp" % TOUCHOSC_DEVICE)
+    changed = TOUCHOSC_DEVICE not in original
     host = urllib.parse.urlsplit(base).hostname or PISTOMP_URL
     try:
         if changed:
             _json_request(opener, "POST", base + "/jack/set_midi_devices", payload={
-                "devs": original + [touch],
+                "devs": original + [TOUCHOSC_DEVICE],
                 "midiAggregatedMode": bool(devices.get("midiAggregatedMode", False)),
                 "midiLoopback": bool(devices.get("midiLoopback", False)),
             }, timeout=30)
@@ -1311,34 +1686,28 @@ def _modui_learn_footswitch_d(base, observer, opener):
         start = len(observer.messages)
         _json_request(
             opener, "POST",
-            base + "/effect/parameter/address//graph/audiofile/enabled",
+            base + "/effect/parameter/address/" + instance + "/" + port,
             payload={
-                "uri": "/midi-learn", "label": "Enabled", "minimum": 0.0,
-                "maximum": 1.0, "value": 1.0, "steps": 0, "tempo": False,
+                "uri": "/midi-learn", "label": label, "minimum": 0.0,
+                "maximum": 1.0, "value": value, "steps": 0, "tempo": False,
                 "dividers": None, "page": None, "subpage": None,
                 "coloured": False, "momentary": None, "operationalMode": "=",
             },
             timeout=30,
         )
         time.sleep(0.3)
-        # TouchOSC bridge OSC /midi expects status, value, controller, channel;
-        # 0xBD is channel 14 note-style status in its byte order.
-        osc = b"/midi\x00\x00\x00" + b",m\x00\x00" + bytes([0, 127, 63, 0xBD])
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         mapped = None
         deadline = time.time() + 8
-        try:
-            while time.time() < deadline:
-                sock.sendto(osc, (host, 12101))
-                time.sleep(0.4)
-                for msg in observer.messages[start:]:
-                    if msg.startswith("midi_map /graph/audiofile enabled 13 63 "):
-                        mapped = msg
-                        break
-                if mapped:
+        prefix = "midi_map %s %s 13 63 " % (instance, port)
+        while time.time() < deadline:
+            _touchosc_midi_cc(host, 127, controller=63, channel=14)
+            time.sleep(0.4)
+            for msg in observer.messages[start:]:
+                if msg.startswith(prefix):
+                    mapped = msg
                     break
-        finally:
-            sock.close()
+            if mapped:
+                break
         if not mapped:
             raise PipelineError("MIDI learn did not receive footswitch D CC 63 on channel 14")
         return mapped
@@ -3055,7 +3424,1346 @@ def cmd_deploy(args):
     print("Deploy complete; state saved to %s" % _state_path(song_dir))
 
 
-def cmd_practice(args):
+def _find_media_tool(name, explicit=None):
+    if explicit:
+        if os.path.isfile(explicit) or shutil.which(explicit):
+            return explicit
+        raise PipelineError("%s not found: %s" % (name, explicit))
+    env_key = "%s_PATH" % name.upper()
+    if os.environ.get(env_key):
+        candidate = os.environ[env_key]
+        if os.path.isfile(candidate) or shutil.which(candidate):
+            return candidate
+    exe = name + (".exe" if os.name == "nt" else "")
+    dirs = []
+    if os.environ.get("FFMPEG_DIR"):
+        dirs.append(os.environ["FFMPEG_DIR"])
+    config = os.environ.get("STEMDECK_CONFIG") or r"C:\StemDeck\data\config.json"
+    if os.path.isfile(config):
+        try:
+            with open(config, "r", encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            key = "ffprobePath" if name == "ffprobe" else "ffmpegPath"
+            if cfg.get(key):
+                candidate = cfg[key]
+                if os.path.isfile(candidate):
+                    return candidate
+                dirs.append(os.path.dirname(candidate))
+        except (OSError, ValueError):
+            pass
+    for folder in dirs:
+        candidate = os.path.join(folder, exe)
+        if os.path.isfile(candidate):
+            return candidate
+    found = shutil.which(name)
+    if found:
+        return found
+    raise PipelineError("%s is required for rehearsal audio assembly; pass it or set %s" % (name, env_key))
+
+
+def _probe_audio(path, ffprobe=None):
+    tool = _find_media_tool("ffprobe", ffprobe)
+    proc = subprocess.run(
+        [tool, "-v", "error", "-select_streams", "a:0", "-show_entries",
+         "stream=codec_name,sample_rate,channels,duration_ts,duration,bits_per_raw_sample",
+         "-of", "json", path],
+        capture_output=True, text=True, timeout=120,
+    )
+    if proc.returncode != 0:
+        raise PipelineError("ffprobe failed on %s: %s" % (path, proc.stderr.strip()[:300]))
+    try:
+        doc = json.loads(proc.stdout or "{}")
+        streams = doc.get("streams") or []
+        if not streams:
+            raise PipelineError("ffprobe found no audio stream in %s" % path)
+        stream = streams[0]
+        codec = str(stream.get("codec_name") or "").lower()
+        sample_rate = int(stream.get("sample_rate") or 0)
+        channels = int(stream.get("channels") or 0)
+        frames = stream.get("duration_ts")
+        if frames is None:
+            duration = float(stream.get("duration") or 0.0)
+            frames = int(round(duration * sample_rate)) if sample_rate else 0
+        frames = int(frames)
+        duration = float(stream.get("duration") or 0.0)
+        if not duration and sample_rate:
+            duration = frames / float(sample_rate)
+        bits = stream.get("bits_per_raw_sample")
+        try:
+            bits = int(bits) if bits is not None else None
+        except (TypeError, ValueError):
+            bits = None
+    except (ValueError, TypeError) as e:
+        raise PipelineError("could not parse ffprobe output for %s: %s" % (path, e))
+    if not sample_rate or not channels or frames <= 0:
+        raise PipelineError("ffprobe reported an empty or invalid audio stream for %s" % path)
+    return {
+        "codec": codec,
+        "sample_rate": sample_rate,
+        "channels": channels,
+        "frames": frames,
+        "duration": duration,
+        "bits": bits,
+    }
+
+
+def _probe_flac(path, ffprobe=None, label="audio file"):
+    info = _probe_audio(path, ffprobe)
+    if info["codec"] != "flac":
+        raise PipelineError("%s is not FLAC (codec %s): %s" % (label, info["codec"], path))
+    return info
+
+
+def _write_zeros(stream, nbytes):
+    chunk = b"\x00" * (1024 * 1024)
+    remaining = nbytes
+    while remaining > 0:
+        part = chunk if remaining >= len(chunk) else chunk[:remaining]
+        stream.write(part)
+        remaining -= len(part)
+
+
+def _encode_flac(out_path, sample_rate, channels, sample_fmt, write_fn, ffmpeg=None):
+    tool = _find_media_tool("ffmpeg", ffmpeg)
+    cmd = [
+        tool, "-y", "-v", "error",
+        "-f", "s32le" if sample_fmt == "s32le" else "s16le",
+        "-ar", str(sample_rate), "-ac", str(channels), "-i", "pipe:0",
+        "-c:a", "flac", "-sample_fmt", "s32" if sample_fmt == "s32le" else "s16",
+        "-compression_level", "5", out_path,
+    ]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        write_fn(proc.stdin)
+        proc.stdin.close()
+        err = proc.stderr.read()
+        rc = proc.wait(timeout=600)
+    except Exception:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        raise
+    finally:
+        try:
+            proc.stderr.close()
+        except OSError:
+            pass
+    if rc != 0:
+        raise PipelineError("ffmpeg failed encoding %s: %s" % (out_path, err.decode("utf-8", "replace").strip()[:400]))
+
+
+def _copy_decoded_stem(source_path, stdin, sample_rate, channels, music_start_frame, music_frames, ffmpeg=None):
+    tool = _find_media_tool("ffmpeg", ffmpeg)
+    frame_bytes = channels * 4
+    cmd = [
+        tool, "-v", "error", "-i", source_path,
+        "-f", "s32le", "-ar", str(sample_rate), "-ac", str(channels), "pipe:1",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    completed = False
+    try:
+        skip = music_start_frame * frame_bytes
+        while skip > 0:
+            chunk = proc.stdout.read(min(skip, 1024 * 1024))
+            if not chunk:
+                raise PipelineError("stem ended before section start in %s" % source_path)
+            skip -= len(chunk)
+        remaining = music_frames * frame_bytes
+        while remaining > 0:
+            chunk = proc.stdout.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise PipelineError("stem ended at %d bytes short of %d music frames in %s" % (
+                    remaining, music_frames, source_path))
+            stdin.write(chunk)
+            remaining -= len(chunk)
+        completed = True
+    finally:
+        # A section stops before the end of the source, so the decoder is cut
+        # off on purpose and may report a broken pipe; only read its error
+        # text when the expected range was not fully copied.
+        try:
+            proc.stdout.close()
+        except OSError:
+            pass
+        if completed:
+            err = b""
+        else:
+            err = proc.stderr.read()
+        try:
+            proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        try:
+            proc.stderr.close()
+        except OSError:
+            pass
+    if not completed:
+        raise PipelineError("ffmpeg failed decoding %s: %s" % (source_path, err.decode("utf-8", "replace").strip()[:300]))
+
+
+def _click_leadin_pcm(sample_rate, channels, leadin_frames, click_offsets_frames):
+    buf = bytearray(leadin_frames * channels * 2)
+    click_len = max(1, int(round(0.045 * sample_rate)))
+    for index, offset in enumerate(click_offsets_frames):
+        if offset < 0 or offset >= leadin_frames:
+            continue
+        # First beat is the accented downbeat: higher pitch and level.
+        freq = 1760.0 if index == 0 else 1175.0
+        amp = 0.80 if index == 0 else 0.45
+        count = min(click_len, leadin_frames - offset)
+        for n in range(count):
+            env = math.exp(-n / (sample_rate * 0.012))
+            sample = int(32767.0 * amp * env * math.sin(2.0 * math.pi * freq * n / sample_rate))
+            for ch in range(channels):
+                struct.pack_into("<h", buf, ((offset + n) * channels + ch) * 2, sample)
+    return bytes(buf)
+
+
+def _grid_bar_list(grid):
+    beats = [float(v) for v in grid["beats"]]
+    marks = sorted((int(r["beat"]), int(r["beats_per_bar"])) for r in grid["regions"])
+    starts = [int(v) for v in grid["bar_starts"]]
+    bars = []
+    for bi, start in enumerate(starts):
+        meter = next((m for s, m in reversed(marks) if s <= start), marks[0][1] if marks else 4)
+        start_time = beats[start]
+        next_start = starts[bi + 1] if bi + 1 < len(starts) else None
+        if next_start is not None:
+            actual_beats = max(1, next_start - start)
+            end_time = beats[next_start]
+        elif grid.get("partial_beats"):
+            actual_beats = max(1, len(beats) - start)
+            end_time = float(grid["duration"])
+        else:
+            actual_beats = max(1, min(meter, len(beats) - start))
+            if start + 1 < len(beats):
+                interval = beats[start + 1] - beats[start]
+            elif start > 0:
+                interval = beats[start] - beats[start - 1]
+            else:
+                interval = float(grid["duration"]) / max(1, actual_beats)
+            end_time = start_time + actual_beats * interval
+        length = max(0.0, end_time - start_time)
+        offsets = [max(0.0, beats[start + i] - start_time) for i in range(actual_beats)]
+        bars.append({
+            "bar_index": bi + 1,
+            "start_beat": start,
+            "meter": actual_beats,
+            "start_seconds": round(start_time, 6),
+            "length_seconds": round(length, 6),
+            "click_offsets_seconds": [round(v, 6) for v in offsets],
+        })
+    return bars
+
+
+def _select_countin_bar(grid, section_start=None):
+    bars = _grid_bar_list(grid)
+    if not bars:
+        raise PipelineError("StemDeck beat grid has no bars for the count-in")
+    if section_start is None or float(section_start) <= 0.05:
+        return bars[0]
+    best = min(bars, key=lambda b: abs(b["start_seconds"] - float(section_start)))
+    if abs(best["start_seconds"] - float(section_start)) <= 0.08:
+        return best
+    earlier = [b for b in bars if b["start_seconds"] <= float(section_start) + 1e-6]
+    return earlier[-1] if earlier else bars[0]
+
+
+def _plan_rehearsal_set(song_title, grid, sample_rate, channels, stem_frames, section=None):
+    if section:
+        start_s = float(section["start"])
+        end_s = float(section["end"])
+        if not (math.isfinite(start_s) and math.isfinite(end_s)) or start_s < 0 or end_s <= start_s:
+            raise PipelineError("section %r has invalid range %.3f-%.3f s" % (section["name"], start_s, end_s))
+        music_start_frame = int(round(start_s * sample_rate))
+        music_end_frame = min(stem_frames, int(round(end_s * sample_rate)))
+        if music_start_frame < 0 or music_start_frame >= stem_frames:
+            raise PipelineError("section %r start %.3f s is outside the stem length" % (section["name"], start_s))
+        if music_end_frame <= music_start_frame:
+            raise PipelineError("section %r ends at or before its start" % section["name"])
+        music_frames = music_end_frame - music_start_frame
+        bar = _select_countin_bar(grid, start_s)
+    else:
+        music_start_frame = 0
+        music_end_frame = stem_frames
+        music_frames = stem_frames
+        bar = _select_countin_bar(grid, None)
+    guard_frames = int(round(GUARD_SECONDS * sample_rate))
+    leadin_frames = int(round(bar["length_seconds"] * sample_rate))
+    if guard_frames <= 0 or leadin_frames <= 0 or music_frames <= 0:
+        raise PipelineError("rehearsal set has an empty guard, lead-in or music region")
+    click_offsets = []
+    for offset in bar["click_offsets_seconds"]:
+        frame = int(round(offset * sample_rate))
+        click_offsets.append(max(0, min(leadin_frames - 1, frame)))
+    total_frames = guard_frames + leadin_frames + music_frames
+    loop_start = round(100.0 * (guard_frames + leadin_frames) / float(total_frames), 9)
+    return {
+        "song": song_title,
+        "section": ({"name": section["name"], "start": start_s, "end": end_s} if section else None),
+        "bar": bar,
+        "guard_frames": guard_frames,
+        "leadin_frames": leadin_frames,
+        "music_start_frame": music_start_frame,
+        "music_end_frame": music_end_frame,
+        "music_frames": music_frames,
+        "total_frames": total_frames,
+        "click_offsets_frames": click_offsets,
+        "loop_start_percent": loop_start,
+        "loop_end_percent": 100.0,
+        "sample_rate": sample_rate,
+        "channels": channels,
+    }
+
+
+def _rehearsal_set_key(section):
+    return "whole" if not section else "section:%s" % section["name"]
+
+
+def _rehearsal_snapshot_name(song_title, section_name=None):
+    base = REHEARSAL_SNAPSHOT_PREFIX + clean_name(song_title)
+    if section_name:
+        base += " - " + clean_name(section_name)
+    return base
+
+
+def _rehearsal_file_base(song_title, section_name=None):
+    base = clean_name(song_title) + " - rehearsal"
+    if section_name:
+        base += " - " + clean_name(section_name)
+    return base
+
+
+def _export_stem_flac(stemdeck, job_id, stem, dest, opener, ffprobe=None):
+    if not stem:
+        raise PipelineError("stem name is required")
+    if not dest.lower().endswith(".flac"):
+        raise PipelineError("per-stem export refuses non-FLAC destination: %s" % dest)
+    url = _mixdown_url(stemdeck, job_id, "flac", [stem])
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    tmp = dest + ".part"
+    size = 0
+    digest = hashlib.sha256()
+    try:
+        req = urllib.request.Request(url)
+        try:
+            with opener.open(req, timeout=600) as resp, open(tmp, "wb") as out:
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    digest.update(chunk)
+                    size += len(chunk)
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            raise PipelineError("StemDeck export of %s failed: HTTP %s: %s" % (stem, e.code, body[:300]))
+        except urllib.error.URLError as e:
+            raise PipelineError("cannot reach StemDeck export %s: %s" % (url, e.reason))
+        if size <= 0:
+            raise PipelineError("StemDeck export of stem %r returned an empty file" % stem)
+        os.replace(tmp, dest)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    try:
+        info = _probe_flac(dest, ffprobe, label="stem %s export" % stem)
+    except PipelineError:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise
+    info.update({"stem": stem, "path": dest, "file": os.path.basename(dest), "bytes": size,
+                 "sha256": digest.hexdigest(), "export_url": url})
+    return info
+
+
+def _validate_stem_probes(probes):
+    rates = {name: info["sample_rate"] for name, info in probes.items()}
+    channels = {name: info["channels"] for name, info in probes.items()}
+    frames = {name: info["frames"] for name, info in probes.items()}
+    if len(set(rates.values())) != 1:
+        raise PipelineError("rehearsal stems have mismatched sample rates (%s); refusing to resample" % (
+            ", ".join("%s=%s" % pair for pair in sorted(rates.items()))))
+    if len(set(channels.values())) != 1:
+        raise PipelineError("rehearsal stems have mismatched channel counts (%s)" % (
+            ", ".join("%s=%s" % pair for pair in sorted(channels.items()))))
+    if len(set(frames.values())) != 1:
+        raise PipelineError("rehearsal stems have mismatched frame counts (%s); refusing to pad or resample" % (
+            ", ".join("%s=%s" % pair for pair in sorted(frames.items()))))
+    return next(iter(rates.values())), next(iter(channels.values())), next(iter(frames.values()))
+
+
+def _ensure_export_stems(song_dir, song_title, state, job_id, job, stemdeck, opener, dry=False, ffprobe=None):
+    stems = _job_stems(job)
+    missing = [name for name in REHEARSAL_STEMS if name not in stems]
+    if missing:
+        raise PipelineError("StemDeck job %s is missing rehearsal stem(s) %s (job stems: %s)" % (
+            job_id, ", ".join(missing), ", ".join(stems)))
+    rehearsal = state.setdefault("rehearsal", {})
+    exports = rehearsal.setdefault("exports", {})
+    probes = {}
+    for stem in REHEARSAL_STEMS:
+        rel = "rehearsal/source/%s - %s.flac" % (clean_name(song_title), stem)
+        dest = os.path.join(song_dir, rel)
+        existing = exports.get(stem) or {}
+        reusable = (
+            existing.get("job_id") == job_id
+            and existing.get("path") == rel
+            and os.path.isfile(dest)
+            and os.path.getsize(dest) == existing.get("bytes"))
+        if reusable:
+            try:
+                reusable = _sha256_file(dest) == existing.get("sha256")
+            except OSError:
+                reusable = False
+        if reusable:
+            info = dict(existing)
+            info.update(_probe_flac(dest, ffprobe, label="stem %s" % stem))
+            info["path"] = dest
+            print("Reusing stem export %s (%d frames, sha256 %s)" % (dest, info["frames"], info["sha256"]))
+        else:
+            if dry:
+                print("dry-run: would export stem %s from %s" % (stem, _mixdown_url(stemdeck, job_id, "flac", [stem])))
+                continue
+            info = _export_stem_flac(stemdeck, job_id, stem, dest, opener, ffprobe=ffprobe)
+            info["job_id"] = job_id
+            export_record = {k: info[k] for k in ("file", "job_id", "bytes", "sha256",
+                                                "frames", "sample_rate", "channels", "bits", "duration",
+                                                "codec", "export_url")}
+            export_record["path"] = rel
+            exports[stem] = export_record
+            info["path"] = dest
+            print("Exported stem %s: %s (%d frames, %d Hz, %d channels, sha256 %s)" % (
+                stem, dest, info["frames"], info["sample_rate"], info["channels"], info["sha256"]))
+        if not dry:
+            probes[stem] = info
+    if dry and len(probes) != len(REHEARSAL_STEMS):
+        return None
+    if not dry:
+        rate, ch, frames = _validate_stem_probes(probes)
+        rehearsal["countin"] = dict(REHEARSAL_COUNTIN)
+        return {"probes": probes, "sample_rate": rate, "channels": ch, "frames": frames}
+    return None
+
+
+def _assemble_rehearsal_set(song_dir, song_title, state, job_id, stem_info, plan, section=None,
+                            ffmpeg=None, ffprobe=None):
+    rehearsal = state.setdefault("rehearsal", {})
+    sets = rehearsal.setdefault("sets", {})
+    key = _rehearsal_set_key(section)
+    section_name = section["name"] if section else None
+    file_base = _rehearsal_file_base(song_title, section_name)
+    set_dir_rel = "rehearsal/" + ("whole" if not section else "section-" + clean_name(section_name))
+    set_dir = os.path.join(song_dir, set_dir_rel)
+    source_hashes = {stem: stem_info["probes"][stem]["sha256"] for stem in REHEARSAL_STEMS}
+    config = {
+        "job_id": job_id,
+        "source_hashes": source_hashes,
+        "sample_rate": plan["sample_rate"],
+        "channels": plan["channels"],
+        "stem_frames": stem_info["frames"],
+        "countin": dict(REHEARSAL_COUNTIN),
+        "section": plan["section"],
+        "bar": plan["bar"],
+    }
+    existing = sets.get(key)
+    if existing and existing.get("config") == config:
+        files = existing.get("files") or {}
+        ok = set(files) == set(REHEARSAL_STEMS) | {"click"}
+        if ok:
+            for role, entry in files.items():
+                path = os.path.join(song_dir, entry.get("path", ""))
+                if not os.path.isfile(path) or os.path.getsize(path) != entry.get("bytes"):
+                    ok = False
+                    break
+                if _sha256_file(path) != entry.get("sha256"):
+                    ok = False
+                    break
+        if ok:
+            print("Reusing rehearsal set %s (%d files, %d frames each)" % (
+                key, len(files), existing.get("total_frames", 0)))
+            return existing
+    os.makedirs(set_dir, exist_ok=True)
+    files = {}
+    for role in list(REHEARSAL_STEMS) + ["click"]:
+        filename = "%s - %s.flac" % (file_base, role)
+        out_path = os.path.join(set_dir, filename)
+        tmp_path = out_path + ".part.flac"
+        rel = set_dir_rel + "/" + filename
+        try:
+            if role == "click":
+                def writer(stdin, _sr=plan["sample_rate"], _ch=plan["channels"], _lead=plan["leadin_frames"],
+                           _total=plan["total_frames"], _guard=plan["guard_frames"],
+                           _music=plan["music_frames"], _offsets=plan["click_offsets_frames"]):
+                    _write_zeros(stdin, _guard * _ch * 2)
+                    stdin.write(_click_leadin_pcm(_sr, _ch, _lead, _offsets))
+                    _write_zeros(stdin, _music * _ch * 2)
+                _encode_flac(tmp_path, plan["sample_rate"], plan["channels"], "s16le", writer, ffmpeg=ffmpeg)
+            else:
+                source = stem_info["probes"][role]["path"]
+                ch = plan["channels"]
+                total_frames = plan["total_frames"]
+                guard = plan["guard_frames"]
+                lead = plan["leadin_frames"]
+                def writer(stdin, _source=source, _sr=plan["sample_rate"], _ch=ch, _guard=guard, _lead=lead,
+                           _start=plan["music_start_frame"], _music=plan["music_frames"], _total=total_frames):
+                    _write_zeros(stdin, (_guard + _lead) * _ch * 4)
+                    _copy_decoded_stem(_source, stdin, _sr, _ch, _start, _music, ffmpeg=ffmpeg)
+                _encode_flac(tmp_path, plan["sample_rate"], plan["channels"], "s32le", writer, ffmpeg=ffmpeg)
+            info = _probe_flac(tmp_path, ffprobe, label="assembled %s %s" % (key, role))
+            if info["frames"] != plan["total_frames"]:
+                raise PipelineError("assembled %s %s has %d frames, expected %d" % (
+                    key, role, info["frames"], plan["total_frames"]))
+            if info["sample_rate"] != plan["sample_rate"] or info["channels"] != plan["channels"]:
+                raise PipelineError("assembled %s %s has %d Hz/%d channels, expected %d Hz/%d" % (
+                    key, role, info["sample_rate"], info["channels"], plan["sample_rate"], plan["channels"]))
+            os.replace(tmp_path, out_path)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+        files[role] = {
+            "path": rel,
+            "file": filename,
+            "bytes": os.path.getsize(out_path),
+            "sha256": _sha256_file(out_path),
+            "frames": info["frames"],
+            "sample_rate": info["sample_rate"],
+            "channels": info["channels"],
+            "bits": info["bits"],
+            "codec": info["codec"],
+        }
+    frames_seen = sorted({entry["frames"] for entry in files.values()})
+    if frames_seen != [plan["total_frames"]]:
+        raise PipelineError("assembled files do not share the expected frame count: %r vs %d" % (
+            frames_seen, plan["total_frames"]))
+    snapshot_name = _rehearsal_snapshot_name(song_title, section_name)
+    entry = {
+        "key": key,
+        "kind": "section" if section else "whole",
+        "song": song_title,
+        "snapshot_name": snapshot_name,
+        "section": plan["section"],
+        "countin": dict(REHEARSAL_COUNTIN),
+        "config": config,
+        "bar": plan["bar"],
+        "guard_frames": plan["guard_frames"],
+        "leadin_frames": plan["leadin_frames"],
+        "click_offsets_frames": plan["click_offsets_frames"],
+        "music_start_frame": plan["music_start_frame"],
+        "music_end_frame": plan["music_end_frame"],
+        "music_frames": plan["music_frames"],
+        "total_frames": plan["total_frames"],
+        "sample_rate": plan["sample_rate"],
+        "channels": plan["channels"],
+        "loop_start_percent": plan["loop_start_percent"],
+        "loop_end_percent": plan["loop_end_percent"],
+        "files": files,
+        "updated_utc": _utc_now(),
+    }
+    sets[key] = entry
+    print("Assembled %s set: %s (%d files, %d frames each: guard %d + lead-in %d + music %d; loop %.9f-%.1f%%)" % (
+        key, set_dir, len(files), plan["total_frames"], plan["guard_frames"], plan["leadin_frames"],
+        plan["music_frames"], plan["loop_start_percent"], plan["loop_end_percent"]))
+    return entry
+
+
+def _ensure_stem_cycler_installed(base, opener, repo_dir, bundle_path=None):
+    url = base + "/effect/get?uri=" + urllib.parse.quote(STEM_CYCLER_URI, safe="")
+    status, _, body = _request(opener, "GET", url, timeout=30)
+    if status == 200:
+        try:
+            info = json.loads(body.decode("utf-8"))
+        except ValueError:
+            info = {}
+        if info.get("valid") and info.get("binary"):
+            return {"installed": False, "binary": info.get("binary"), "version": info.get("version")}
+    if bundle_path:
+        if not os.path.isfile(bundle_path):
+            raise PipelineError("Stem Cycler bundle not found: %s" % bundle_path)
+        candidates = [bundle_path]
+    else:
+        candidates = [
+            os.path.join(repo_dir, "stem-cycler.lv2", "build", "stem-cycler.lv2.tar.gz"),
+            os.path.join(os.path.dirname(repo_dir), "backups", "stem-cycler.lv2.tar.gz"),
+            os.path.join(DEFAULT_BACKUPS_DIR, "stem-cycler.lv2.tar.gz"),
+        ]
+    archive = next((path for path in candidates if path and os.path.isfile(path)), None)
+    built_now = False
+    if archive is None:
+        archive = os.path.join(repo_dir, "stem-cycler.lv2", "build", "stem-cycler.lv2.tar.gz")
+        script = os.path.join(repo_dir, "stem-cycler.lv2", "build-aarch64.sh")
+        if not os.path.isfile(script):
+            raise PipelineError("Stem Cycler is not installed, no bundle archive was found, and build recipe not found: %s" % script)
+        env = os.environ.copy()
+        engine = shutil.which("podman") or shutil.which("docker")
+        if engine:
+            probe = subprocess.run([engine, "image", "exists", "localhost/carla-cross:bookworm"],
+                                   capture_output=True, timeout=60)
+            if probe.returncode == 0:
+                env.setdefault("IMAGE", "localhost/carla-cross:bookworm")
+        print("Building Stem Cycler aarch64 bundle with %s" % script)
+        proc = subprocess.run(["bash", script], cwd=os.path.join(repo_dir, "stem-cycler.lv2"), env=env,
+                              capture_output=True, text=True, timeout=900)
+        if proc.returncode != 0:
+            raise PipelineError("Stem Cycler build failed: %s" % (proc.stderr or proc.stdout)[-500:])
+        built_now = True
+    if not os.path.isfile(archive):
+        raise PipelineError("Stem Cycler bundle archive not found: %s" % archive)
+    with open(archive, "rb") as fh:
+        data = fh.read()
+    status, _, body = _request(
+        opener, "POST", base + "/effect/install/", data=data,
+        headers={"Content-Type": "application/gzip"}, timeout=300)
+    text = body.decode("utf-8", "replace")
+    try:
+        reply = json.loads(text)
+    except ValueError:
+        reply = {}
+    inner = reply.get("result") if isinstance(reply.get("result"), dict) else reply
+    if status != 200 or not reply.get("ok") or not inner.get("ok") or STEM_CYCLER_URI not in (inner.get("installed") or []):
+        raise PipelineError("Stem Cycler install failed: HTTP %s %s" % (status, text[:300]))
+    info = None
+    last = None
+    for attempt in range(6):
+        time.sleep(0.8 + 0.4 * attempt)
+        status, _, body = _request(opener, "GET", url, timeout=30)
+        if status != 200:
+            last = "HTTP %s" % status
+            continue
+        try:
+            info = json.loads(body.decode("utf-8"))
+        except ValueError:
+            last = body[:200].decode("utf-8", "replace")
+            continue
+        if info.get("valid") and info.get("binary"):
+            break
+        last = repr(info)[:200]
+    if not info or not info.get("valid") or not info.get("binary"):
+        raise PipelineError("Stem Cycler is not valid after install: %s" % (last or "no reply"))
+    return {"installed": True, "built": built_now, "archive": archive,
+            "archive_sha256": hashlib.sha256(data).hexdigest(),
+            "binary": info.get("binary"), "version": info.get("version"), "reply": reply}
+
+
+def _add_effect(base, opener, instance, uri, x, y):
+    query = urllib.parse.urlencode({"x": x, "y": y, "uri": uri})
+    url = base + "/effect/add/" + instance + "?" + query
+    status, _, body = _request(opener, "GET", url, timeout=60)
+    text = body.decode("utf-8", "replace")
+    if status != 200 or not text.strip() or text.strip() in ("false", "null"):
+        raise PipelineError("could not add %s (%s): HTTP %s %s" % (instance, uri, status, text[:300]))
+    return text
+
+
+def _connect_effect(base, opener, source, target):
+    url = base + "/effect/connect/" + source + "," + target
+    status, _, body = _request(opener, "GET", url, timeout=30)
+    text = body.decode("utf-8", "replace").strip()
+    if status != 200 or text.lower() not in ("true", "1"):
+        raise PipelineError("could not connect %s -> %s: HTTP %s %s" % (source, target, status, text[:200]))
+
+
+def _rehearsal_cv_maps(mode="enabled"):
+    maps = []
+    for source_sym, label, instance, port, minimum, maximum, value in REHEARSAL_CV_MAPS:
+        target_port = ":bypass" if mode == "bypass" and source_sym == "run" else port
+        maps.append((source_sym, label, instance, target_port, minimum, maximum, value))
+    return tuple(maps)
+
+
+def _rehearsal_cv_payload(source_sym, label, minimum, maximum, value, uri=None):
+    return {
+        "uri": uri or ("/cv/graph/cycler/" + source_sym), "label": label,
+        "minimum": minimum, "maximum": maximum, "value": value, "steps": 0,
+        "tempo": False, "dividers": None, "page": None, "subpage": None,
+        "coloured": False, "momentary": None, "operationalMode": "=",
+    }
+
+
+def _post_rehearsal_cv_map(base, opener, source_sym, label, instance, port, minimum, maximum, value):
+    payload = _rehearsal_cv_payload(source_sym, label, minimum, maximum, value)
+    status, _, body = _request(
+        opener, "POST", base + "/effect/parameter/address/" + instance + "/" + port,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, timeout=30)
+    text = body.decode("utf-8", "replace").strip()
+    return status == 200 and text.lower() in ("true", "1"), "HTTP %s %s" % (status, text[:200])
+
+
+def _unaddress_rehearsal_cv(base, opener, source_sym, label, instance, port, minimum, maximum, value):
+    payload = _rehearsal_cv_payload(source_sym, label, minimum, maximum, value, uri="null")
+    status, _, body = _request(
+        opener, "POST", base + "/effect/parameter/address/" + instance + "/" + port,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"}, timeout=30)
+    text = body.decode("utf-8", "replace").strip()
+    if status != 200 or text.lower() not in ("true", "1"):
+        raise PipelineError("could not clear %s from %s/%s: HTTP %s %s" % (
+            "/cv/graph/cycler/" + source_sym, instance, port, status, text[:200]))
+
+
+def _setup_rehearsal_cv(base, opener):
+    registered = set()
+    for source_sym, label, _instance, _port, _minimum, _maximum, _value in REHEARSAL_CV_MAPS:
+        uri = "/cv/graph/cycler/" + source_sym
+        if uri not in registered:
+            data = urllib.parse.urlencode({"uri": uri, "name": label}).encode("utf-8")
+            status, _, body = _request(
+                opener, "POST", base + "/pedalboard/cv_addressing_plugin_port/add", data=data,
+                headers={"Content-Type": "application/x-www-form-urlencoded"}, timeout=30)
+            try:
+                reply = json.loads(body.decode("utf-8", "replace"))
+            except ValueError:
+                reply = {}
+            if status != 200 or not reply.get("ok"):
+                raise PipelineError("could not register CV port %s: HTTP %s %s" % (
+                    uri, status, body[:200].decode("utf-8", "replace")))
+            registered.add(uri)
+    for source_sym, label, instance, port, minimum, maximum, value in _rehearsal_cv_maps("enabled"):
+        if source_sym == "run":
+            continue
+        ok, detail = _post_rehearsal_cv_map(base, opener, source_sym, label, instance, port,
+                                            minimum, maximum, value)
+        if not ok:
+            raise PipelineError("could not map /cv/graph/cycler/%s to %s/%s: %s" % (
+                source_sym, instance, port, detail))
+    enabled_runs = [m for m in _rehearsal_cv_maps("enabled") if m[0] == "run"]
+    mapped_runs = []
+    refused = None
+    for mapping in enabled_runs:
+        source_sym, label, instance, port, minimum, maximum, value = mapping
+        ok, detail = _post_rehearsal_cv_map(base, opener, source_sym, label, instance, port,
+                                            minimum, maximum, value)
+        if not ok:
+            refused = (instance, detail)
+            break
+        mapped_runs.append(mapping)
+    if refused is None:
+        return "enabled"
+    print("MOD-UI refused run CV to Enabled at %s (%s); using the :bypass fallback" % (
+        refused[0], refused[1]))
+    for source_sym, label, instance, port, minimum, maximum, value in mapped_runs:
+        _unaddress_rehearsal_cv(base, opener, source_sym, label, instance, port,
+                                minimum, maximum, value)
+    for source_sym, label, instance, port, minimum, maximum, value in _rehearsal_cv_maps("bypass"):
+        if source_sym != "run":
+            continue
+        ok, detail = _post_rehearsal_cv_map(base, opener, source_sym, label, instance, port,
+                                            minimum, maximum, value)
+        if not ok:
+            raise PipelineError("could not map /cv/graph/cycler/%s to %s/%s: %s" % (
+                source_sym, instance, port, detail))
+    return "bypass"
+
+
+def _parse_rehearsal_state(messages, players=REHEARSAL_PLAYERS, cycler=STEM_CYCLER_INSTANCE):
+    state = {"players": {}, "cycler": {"uri": None, "outputs": {}, "ports": {}, "parameters": {}}}
+    for name, _instance in players:
+        state["players"][name] = {"uri": None, "outputs": {}, "ports": {}, "parameters": {}}
+    player_by_instance = {instance: name for name, instance in players}
+    for msg in messages:
+        if msg.startswith("add "):
+            parts = msg.split(" ")
+            if len(parts) >= 3:
+                if parts[1] in player_by_instance:
+                    player = state["players"][player_by_instance[parts[1]]]
+                    player["uri"] = parts[2]
+                    # MOD-UI's initial websocket report carries a plugin's
+                    # bypass state only in this add flag, not in a port message.
+                    if len(parts) >= 6:
+                        try:
+                            player["ports"][":bypass"] = float(parts[5])
+                        except ValueError:
+                            pass
+                elif parts[1] == cycler:
+                    state["cycler"]["uri"] = parts[2]
+            continue
+        out = _parse_output_message(msg)
+        if out and out[0] in player_by_instance:
+            state["players"][player_by_instance[out[0]]]["outputs"][out[1]] = out[2]
+            continue
+        if out and out[0] == cycler:
+            state["cycler"]["outputs"][out[1]] = out[2]
+            continue
+        patch = _parse_patch_message(msg)
+        if patch:
+            if patch["instance"] in player_by_instance:
+                state["players"][player_by_instance[patch["instance"]]]["parameters"][patch["uri"]] = (
+                    patch["writable"], patch["value"])
+            elif patch["instance"] == cycler:
+                state["cycler"]["parameters"][patch["uri"]] = (patch["writable"], patch["value"])
+            continue
+        if msg.startswith("param_set "):
+            parts = msg.split(" ", 3)
+            if len(parts) == 4:
+                try:
+                    val = float(parts[3])
+                except ValueError:
+                    continue
+                if parts[1] in player_by_instance:
+                    state["players"][player_by_instance[parts[1]]]["ports"][parts[2]] = val
+                elif parts[1] == cycler:
+                    state["cycler"]["ports"][parts[2]] = val
+    return state
+
+
+def _read_rehearsal_live(base, settle=0.6):
+    return _parse_rehearsal_state(_read_ui_state(base, settle=settle))
+
+
+def _allocate_cycler_tag(state, exclude):
+    rehearsal = state.setdefault("rehearsal", {})
+    tags = rehearsal.setdefault("snapshot_tags", {})
+    used = set(exclude)
+    used.update(tags.values())
+    for candidate in range(1, 128):
+        if candidate not in used:
+            return candidate
+    raise PipelineError("all 127 cycler tags are in use; remove an old Rehearsal Backing snapshot first")
+
+
+def _configure_rehearsal_player(sender, observer, role, instance, targets, loop_start_percent,
+                                  loop_end_percent, cv_mode):
+    # Loading a file into Audio File Plus can reset the transport and loop
+    # values, so write final parked settings after the path. The plugin
+    # processes during the load (bypass off, volume 0) so the path and loop
+    # settings take effect before bypass is applied for bypass CV mode.
+    # Enabled is MOD-UI's designated bypass port, so it is driven only through
+    # :bypass here and by the run CV map; param_set on enabled is rejected by
+    # MOD-UI while its websocket still echoes the requested value.
+    target = targets[role]
+    _modui_param_set(sender, observer, instance + "/:bypass", 0)
+    for sym, value in (("host_sync", 0), ("loop_mode", 1), ("keep_loop_on_track", 0),
+                       ("quad_channels", 0), ("volume", 0),
+                       ("seek", 100), ("loop_start", loop_start_percent),
+                       ("loop_end", loop_end_percent)):
+        _modui_param_set(sender, observer, instance + "/" + sym, value)
+    _modui_patch_set(sender, observer, instance, AUDIOFILE_PATH_PARAM, target)
+    for sym, value in (("host_sync", 0), ("loop_mode", 1), ("keep_loop_on_track", 0),
+                       ("quad_channels", 0), ("volume", 100),
+                       ("seek", 100), ("loop_start", loop_start_percent),
+                       ("loop_end", loop_end_percent)):
+        _modui_param_set(sender, observer, instance + "/" + sym, value)
+    _modui_param_set(sender, observer, instance + "/:bypass", 1 if cv_mode == "bypass" else 0)
+
+
+def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_levels, opener, cv_mode="enabled", timeout=900):
+    url = base + "/pedalboard/pack_bundle/?bundlepath=" + urllib.parse.quote(bundle, safe="/")
+    last_error = None
+    data = None
+    for attempt in range(2):
+        status, _, body = _request(opener, "GET", url, timeout=timeout)
+        if status == 200:
+            data = body
+            break
+        last_error = "pack_bundle failed: HTTP %s: %s" % (status, body[:200].decode("utf-8", "replace"))
+        time.sleep(1.0)
+    if data is None:
+        raise PipelineError(last_error or "pack_bundle failed")
+    tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    names = tf.getnames()
+    snap_name = next((n for n in names if n.endswith("/snapshots.json") or n == "snapshots.json"), None)
+    addr_name = next((n for n in names if n.endswith("/addressings.json") or n == "addressings.json"), None)
+    if not snap_name:
+        raise PipelineError("saved Rehearsal Backing bundle has no snapshots.json")
+    snapshots_doc = json.loads(tf.extractfile(snap_name).read().decode("utf-8"))
+    addr = json.loads(tf.extractfile(addr_name).read().decode("utf-8")) if addr_name else {}
+    ttl_name = None
+    ttl = None
+    for name in names:
+        if not name.endswith(".ttl") or name.endswith("/manifest.ttl") or name.endswith("/effect.ttl") or name.endswith("manifest.ttl") or name.endswith("effect.ttl"):
+            continue
+        text = tf.extractfile(name).read().decode("utf-8", "replace")
+        if 'doap:name "' + REHEARSAL_BOARD_TITLE + '"' in text:
+            ttl_name, ttl = name, text
+            break
+    if ttl is None:
+        raise PipelineError("saved Rehearsal Backing bundle has no main TTL naming %r" % REHEARSAL_BOARD_TITLE)
+    problems = []
+    snaps = snapshots_doc.get("snapshots") or []
+    for snap in snaps:
+        if "stem backing" in str(snap.get("name") or "").lower():
+            problems.append("snapshot name uses forbidden stem backing wording: %r" % snap.get("name"))
+    forbidden = ["stem backing"]
+    if "stem backing" in ttl.lower():
+        problems.append("board TTL uses forbidden stem backing wording")
+    base_snapshot = next((s for s in snaps if s.get("name") == "Default"), None)
+    if base_snapshot is None:
+        problems.append("bundle has no Default snapshot")
+
+    def player_param(data, inst, uri):
+        entry = ((data.get(inst) or {}).get("parameters") or {}).get(uri)
+        if isinstance(entry, list) and entry:
+            return entry[0]
+        return entry
+
+    for entry in expected_sets:
+        title = entry["snapshot_name"]
+        if "rehearsal" not in title.lower() or "stem backing" in title.lower():
+            problems.append("snapshot name %r does not use rehearsing wording" % title)
+        matches = [s for s in snaps if s.get("name") == title]
+        if len(matches) != 1:
+            problems.append("snapshots.json has %d entries named %r (expected 1)" % (len(matches), title))
+            continue
+        data = matches[0].get("data") or {}
+        for needed in ("nam", "drums", "bass", "vocals", "click", "cycler"):
+            if needed not in data:
+                problems.append("snapshot %r lacks plugin data %s" % (title, needed))
+        if "nam" in data:
+            got_nam = player_param(data, "nam", NAM_MODEL_PARAM)
+            if got_nam != nam_target:
+                problems.append("snapshot %r NAM model is %r, expected %r" % (title, got_nam, nam_target))
+            nam_ports = data["nam"].get("ports") or {}
+            for sym in ("input_level", "output_level"):
+                got = nam_ports.get(sym)
+                want = base_nam_levels.get(sym, 0.0)
+                if got is None or abs(float(got) - float(want)) > 0.0005:
+                    problems.append("snapshot %r NAM %s is %r, expected %r" % (title, sym, got, want))
+        loop_values = {}
+        for name, _instance in REHEARSAL_PLAYERS:
+            pdata = data.get(name)
+            if not isinstance(pdata, dict):
+                continue
+            target = entry["targets"][name]
+            got_path = player_param(data, name, AUDIOFILE_PATH_PARAM)
+            if got_path != target:
+                problems.append("snapshot %r %s path is %r, expected %r" % (title, name, got_path, target))
+            ports = pdata.get("ports") or {}
+            # Enabled is MOD-UI's designated bypass port: snapshot load skips
+            # its stored value and derives it from bypassed, and in enabled CV
+            # mode the run CV map drives it at runtime. Only bypassed is fixed
+            # in the stored snapshot (False for enabled CV, True for fallback).
+            for sym, want in (("host_sync", 0.0), ("loop_mode", 1.0), ("keep_loop_on_track", 0.0),
+                              ("loop_start", entry["loop_start_percent"]),
+                              ("loop_end", entry["loop_end_percent"]),
+                              ("seek", 100.0), ("volume", 100.0)):
+                got = ports.get(sym)
+                if got is None or abs(float(got) - float(want)) > 0.0005:
+                    problems.append("snapshot %r %s %s is %r, expected %r" % (title, name, sym, got, want))
+            loop_values[name] = (ports.get("loop_start"), ports.get("loop_end"))
+            expected_bypass = cv_mode == "bypass"
+            if pdata.get("bypassed") is not expected_bypass:
+                problems.append("snapshot %r %s bypassed is %r, expected %r for %s CV mode" % (
+                    title, name, pdata.get("bypassed"), expected_bypass, cv_mode))
+        if len(set(loop_values.values())) > 1:
+            problems.append("snapshot %r players disagree on loop points: %r" % (title, loop_values))
+        cdata = data.get("cycler") or {}
+        cports = cdata.get("ports") or {}
+        if "tag" not in cports or int(round(float(cports["tag"]))) != int(entry["tag"]):
+            problems.append("snapshot %r cycler tag is %r, expected %r" % (title, cports.get("tag"), entry["tag"]))
+        if "next" not in cports or abs(float(cports["next"]) - 0.5) > 0.0005:
+            problems.append("snapshot %r cycler next is %r, expected 0.5" % (title, cports.get("next")))
+
+    expected_cv = {}
+    for source_sym, label, instance, port, minimum, maximum, _value in _rehearsal_cv_maps(cv_mode):
+        expected_cv.setdefault("/cv/graph/cycler/" + source_sym, []).append({
+            "instance": instance.replace("/graph/", "", 1), "port": port,
+            "minimum": minimum, "maximum": maximum, "operational_mode": "=",
+        })
+    for uri, rows in expected_cv.items():
+        item = addr.get(uri)
+        if not isinstance(item, dict) or not item.get("name"):
+            problems.append("addressings.json lacks CV port %s" % uri)
+            continue
+        addrs = item.get("addrs") or []
+        for want in rows:
+            found = None
+            for got in addrs:
+                if (str(got.get("instance") or "").replace("/graph/", "", 1) == want["instance"]
+                        and got.get("port") == want["port"]
+                        and abs(float(got.get("minimum", 1e9)) - want["minimum"]) <= 0.0005
+                        and abs(float(got.get("maximum", 1e9)) - want["maximum"]) <= 0.0005
+                        and str(got.get("operational_mode") or "") == "="):
+                    found = got
+                    break
+            if found is None:
+                problems.append("addressings.json %s lacks mapping %r (got %r)" % (uri, want, addrs))
+
+    compact = " ".join(ttl.split())
+    arcs = [("capture_1", "nam/input"), ("nam/output", "playback_1"), ("nam/output", "playback_2")]
+    for name, _instance in REHEARSAL_PLAYERS:
+        arcs.append((name + "/lv2_audio_out_1", "playback_1"))
+        arcs.append((name + "/lv2_audio_out_2", "playback_2"))
+    for src, dst in arcs:
+        if ("ingen:tail <%s> ; ingen:head <%s> ." % (src, dst)) not in compact:
+            problems.append("missing connection %s -> %s" % (src, dst))
+    if "<" + NAM_URI + ">" not in ttl:
+        problems.append("missing NAM 2.0 plugin prototype")
+    if "<" + STEM_CYCLER_URI + ">" not in ttl:
+        problems.append("missing Stem Cycler plugin prototype")
+    if "<" + AUDIOFILE_URI + ">" in ttl:
+        problems.append("Rehearsal Backing uses stock Audio File")
+    blocks = {}
+    for chunk in re.split(r"\n(?=<)", ttl):
+        first = chunk.split(">", 1)
+        if len(first) == 2:
+            key = first[0].lstrip("<").strip()
+            blocks[key] = chunk
+    for name, _instance in REHEARSAL_PLAYERS:
+        block = blocks.get(name)
+        if block is None:
+            problems.append("TTL lacks %s plugin block" % name)
+        elif ("<" + AUDIOFILE_PLUS_URI + ">") not in block:
+            problems.append("TTL block %s does not use Audio File Plus" % name)
+    if len(re.findall(re.escape("<" + AUDIOFILE_PLUS_URI + ">"), ttl)) < 4:
+        problems.append("TTL names fewer than four Audio File Plus instances")
+    cycler_block = blocks.get("cycler")
+    if cycler_block is None or ("<" + STEM_CYCLER_URI + ">") not in cycler_block:
+        problems.append("TTL cycler block does not use Stem Cycler")
+    bindings = re.findall(r"<([^>\s/]+/[^>\s]+)>\s*[^<]*?midi:binding \[([^\]]*)\]", ttl, flags=re.S)
+    found = []
+    for port_name, body in bindings:
+        ch = re.search(r"midi:channel\s+(\d+)", body)
+        cc = re.search(r"midi:controllerNumber\s+(\d+)", body)
+        if ch and cc:
+            found.append({"port": port_name, "channel": int(ch.group(1)), "controller": int(cc.group(1))})
+    expected_binding = {"port": "cycler/next", "channel": 13, "controller": 63}
+    if found != [expected_binding]:
+        problems.append("expected exactly cycler/next MIDI channel 13 CC 63, got %r" % (found,))
+    if problems:
+        raise PipelineError("Rehearsal Backing bundle verification failed: " + "; ".join(problems))
+    return {
+        "ttl_name": ttl_name,
+        "snapshot_names": [s.get("name") for s in snaps],
+        "snapshots": {entry["snapshot_name"]: entry["snapshot_index"] for entry in expected_sets},
+        "cycler_cv_maps": sorted(expected_cv),
+        "midi_binding": expected_binding,
+        "addressings_keys": sorted(addr.keys()),
+        "connections": ["%s -> %s" % pair for pair in arcs],
+        "cv_mode": cv_mode,
+    }
+
+
+def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, file_base, hostname, opener):
+    rehearsal = state.setdefault("rehearsal", {})
+    repo_dir = os.path.dirname(os.path.abspath(__file__))
+    boards = _json_request(opener, "GET", base + "/pedalboard/list", timeout=30)
+    board = next((b for b in boards if b.get("title") == REHEARSAL_BOARD_TITLE), None)
+    existing_board = board is not None
+    status, _, cur = _request(opener, "GET", base + "/pedalboard/current", timeout=20)
+    current_before = cur.decode("utf-8", "replace").strip() if status == 200 else ""
+    if existing_board and board.get("bundle") and current_before == board.get("bundle"):
+        prior_before = ((state.get("rehearsal") or {}).get("deploy") or {}).get("current_before") or ""
+        current_before = "" if prior_before == current_before else prior_before
+        print("Rehearsal Backing was already current; preserving previous board %s" % (current_before or "(none)"))
+    backups_dir = getattr(args, "backups_dir", None) or DEFAULT_BACKUPS_DIR
+    backup = _run_fresh_backup(hostname, backups_dir)
+    print("Fresh backup before deploy: %s (boards %d, archive sha256 %s)" % (
+        backup["dir"], backup["boards"], backup["archive_sha256"]))
+    created_new = False
+    bundle = board.get("bundle") if board else None
+    cycler = None
+    uploads = {}
+    try:
+        cycler = _ensure_stem_cycler_installed(base, opener, repo_dir, getattr(args, "cycler_bundle", None))
+        print("Stem Cycler: %s (%s)" % ("installed now" if cycler.get("installed") else "already installed", cycler.get("binary")))
+        nam_target = USER_FILES + "/" + NAM_FOLDER + "/" + os.path.basename(nam_path)
+        uploads["nam"] = _upload_user_file(file_base, NAM_FOLDER, nam_path, opener)[0]
+        set_targets = []
+        for entry in sets:
+            targets = {}
+            for role, info in entry["files"].items():
+                local = os.path.join(song_dir, info["path"])
+                action = _upload_user_file(file_base, AUDIO_FOLDER, local, opener)[0]
+                uploads[info["file"]] = action
+                targets[role] = USER_FILES + "/" + AUDIO_FOLDER + "/" + info["file"]
+            set_targets.append((entry, targets))
+        print("Uploads: NAM %s; audio %s" % (uploads.get("nam"), ", ".join(
+            "%s=%s" % (entry["key"], uploads.get(entry["files"]["drums"]["file"])) for entry, _ in set_targets)))
+        if existing_board:
+            if board.get("broken"):
+                raise PipelineError("saved Rehearsal Backing board is marked broken")
+            bundle = board.get("bundle") or bundle
+            _load_board(base, bundle, opener)
+            time.sleep(1.0)
+        else:
+            _request(opener, "GET", base + "/reset", timeout=30)
+            time.sleep(0.5)
+            _add_effect(base, opener, NAM_INSTANCE, NAM_URI, 600, 380)
+            for index, (name, instance) in enumerate(REHEARSAL_PLAYERS):
+                _add_effect(base, opener, instance, AUDIOFILE_PLUS_URI, 340 + 190 * index, 620)
+            _add_effect(base, opener, STEM_CYCLER_INSTANCE, STEM_CYCLER_URI, 600, 120)
+            time.sleep(0.5)
+            _connect_effect(base, opener, "/graph/capture_1", "/graph/nam/input")
+            _connect_effect(base, opener, "/graph/nam/output", "/graph/playback_1")
+            _connect_effect(base, opener, "/graph/nam/output", "/graph/playback_2")
+            for _name, instance in REHEARSAL_PLAYERS:
+                _connect_effect(base, opener, instance + "/lv2_audio_out_1", "/graph/playback_1")
+                _connect_effect(base, opener, instance + "/lv2_audio_out_2", "/graph/playback_2")
+            time.sleep(0.4)
+        cv_mode = _setup_rehearsal_cv(base, opener)
+        if cv_mode == "bypass":
+            print("CV mode: :bypass fallback (run CV drives bypass; seek and gate maps unchanged)")
+        else:
+            print("CV mode: Enabled (run CV drives enabled; seek and gate maps set)")
+        host, port = _ui_host_port(base)
+        sender = _WebSocket(host, port)
+        time.sleep(0.4)
+        observer = _WebSocket(host, port)
+        time.sleep(0.5)
+        try:
+            midi_learn = _modui_learn_footswitch_d(
+                base, observer, opener, instance=STEM_CYCLER_INSTANCE, port="next",
+                label="Next", value=0.5)
+            print("Bound footswitch D to cycler next: %s" % midi_learn)
+            snapshots = _json_request(opener, "GET", base + "/snapshot/list", timeout=20)
+            name_to_id = {name: int(idx) for idx, name in snapshots.items()}
+            if existing_board:
+                base_levels = _read_default_nam_levels(base, bundle, opener)
+            else:
+                base_levels = rehearsal.get("nam_levels") or {"input_level": 0.0, "output_level": 0.0}
+            if not existing_board:
+                if "Default" in name_to_id:
+                    _json_request(opener, "GET", base + "/snapshot/load?id=%d" % name_to_id["Default"], timeout=30)
+                    time.sleep(0.4)
+                _modui_param_set(sender, observer, NAM_INSTANCE + "/input_level", base_levels["input_level"])
+                _modui_param_set(sender, observer, NAM_INSTANCE + "/output_level", base_levels["output_level"])
+                for _name, instance in REHEARSAL_PLAYERS:
+                    _modui_param_set(sender, observer, instance + "/:bypass", 1 if cv_mode == "bypass" else 0)
+                    for sym, value in (("host_sync", 0), ("loop_mode", 1), ("keep_loop_on_track", 0),
+                                       ("quad_channels", 0), ("volume", 100),
+                                       ("seek", 100), ("loop_start", 0), ("loop_end", 100)):
+                        _modui_param_set(sender, observer, instance + "/" + sym, value)
+                # MIDI learn may leave a Next edge latched; two tag changes reset
+                # the cycler to state 000 before the Default snapshot records it.
+                _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/tag", 1.0)
+                _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/tag", 0.0)
+                _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/next", 0.5)
+                if not _json_request(opener, "POST", base + "/snapshot/save", payload=None, timeout=30):
+                    raise PipelineError("snapshot/save for Default failed")
+                print("Saved Default snapshot for Rehearsal Backing")
+            existing_tags = {}
+            for name, idx in name_to_id.items():
+                if name == "Default":
+                    continue
+                try:
+                    _json_request(opener, "GET", base + "/snapshot/load?id=%d" % idx, timeout=30)
+                    time.sleep(0.35)
+                    live_tag = _read_rehearsal_live(base, settle=0.35)
+                    tag_val = live_tag["cycler"]["ports"].get("tag")
+                    if tag_val is not None:
+                        existing_tags[int(round(tag_val))] = name
+                except PipelineError:
+                    pass
+            if not existing_tags and not (rehearsal.get("snapshot_tags") or {}):
+                existing_tags[0] = "Default"
+            snapshot_results = []
+            tags_map = rehearsal.setdefault("snapshot_tags", {})
+            for entry, targets in set_targets:
+                title = entry["snapshot_name"]
+                if title in name_to_id:
+                    snap_id = name_to_id[title]
+                    _json_request(opener, "GET", base + "/snapshot/load?id=%d" % snap_id, timeout=30)
+                    time.sleep(0.6)
+                else:
+                    _json_request(opener, "GET", base + "/snapshot/load?id=%d" % name_to_id.get("Default", 0), timeout=30)
+                    time.sleep(0.5)
+                    snap_id = None
+                _modui_patch_set(sender, observer, NAM_INSTANCE, NAM_MODEL_PARAM, nam_target)
+                _modui_param_set(sender, observer, NAM_INSTANCE + "/input_level", base_levels["input_level"])
+                _modui_param_set(sender, observer, NAM_INSTANCE + "/output_level", base_levels["output_level"])
+                for role, instance in REHEARSAL_PLAYERS:
+                    _configure_rehearsal_player(
+                        sender, observer, role, instance, targets,
+                        entry["loop_start_percent"], entry["loop_end_percent"], cv_mode)
+                exclude = set(existing_tags)
+                current_tag_val = None
+                try:
+                    live_now = _read_rehearsal_live(base, settle=0.35)
+                    current_tag_val = live_now["cycler"]["ports"].get("tag")
+                except PipelineError:
+                    pass
+                if current_tag_val is not None:
+                    exclude.add(int(round(current_tag_val)))
+                tag = _allocate_cycler_tag(state, exclude)
+                _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/tag", float(tag))
+                time.sleep(0.25)
+                _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/next", 0.5)
+                time.sleep(0.35)
+                if snap_id is None:
+                    saveas = _json_request(
+                        opener, "GET", base + "/snapshot/saveas?title=" + urllib.parse.quote(title, safe=""), timeout=30)
+                    if not saveas.get("ok") or saveas.get("title") != title:
+                        raise PipelineError("snapshot/saveas for %r failed or renamed: %r" % (title, saveas))
+                    snap_id = int(saveas.get("id"))
+                else:
+                    if not _json_request(opener, "POST", base + "/snapshot/save", payload=None, timeout=30):
+                        raise PipelineError("snapshot/save for %r failed" % title)
+                name_to_id[title] = snap_id
+                tags_map[title] = tag
+                existing_tags[tag] = title
+                entry["snapshot_index"] = snap_id
+                entry["tag"] = tag
+                entry["targets"] = {name: targets[name] for name, _inst in REHEARSAL_PLAYERS}
+                snapshot_results.append({"name": title, "index": snap_id, "tag": tag})
+                print("Saved snapshot %r index %d with cycler tag %d" % (title, snap_id, tag))
+        finally:
+            try:
+                observer.close()
+            finally:
+                sender.close()
+        save_data = urllib.parse.urlencode({"title": REHEARSAL_BOARD_TITLE, "asNew": "0" if existing_board else "1"}).encode("utf-8")
+        status, _, body = _request(
+            opener, "POST", base + "/pedalboard/save", data=save_data,
+            headers={"Content-Type": "application/x-www-form-urlencoded",
+                     "X-Requested-With": "XMLHttpRequest"}, timeout=120)
+        try:
+            saved = json.loads(body.decode("utf-8", "replace"))
+        except ValueError:
+            saved = {}
+        if status != 200 or not saved.get("ok") or not saved.get("bundlepath"):
+            raise PipelineError("pedalboard/save failed: HTTP %s %s" % (status, body[:300]))
+        if not existing_board:
+            created_new = True
+            bundle = saved["bundlepath"]
+            if saved.get("title") != REHEARSAL_BOARD_TITLE:
+                raise PipelineError("saved board was renamed to %r instead of %r" % (
+                    saved.get("title"), REHEARSAL_BOARD_TITLE))
+        else:
+            bundle = saved.get("bundlepath") or bundle
+        print("Saved board %r: %s" % (REHEARSAL_BOARD_TITLE, bundle))
+        base_levels = _read_default_nam_levels(base, bundle, opener)
+        verified = _verify_rehearsal_bundle(base, bundle, sets, nam_target, base_levels, opener, cv_mode=cv_mode)
+        print("Verified Rehearsal Backing bundle: TTL %s; snapshots %s; CV mode %s; CV ports %s; MIDI %s" % (
+            verified["ttl_name"], verified["snapshot_names"], verified["cv_mode"],
+            ", ".join(verified["cycler_cv_maps"]), verified["midi_binding"]))
+        restored = None
+        if current_before and current_before != bundle:
+            _load_board(base, current_before, opener)
+            restored = current_before
+            print("Restored current board: %s" % restored)
+        return {
+            "board": REHEARSAL_BOARD_TITLE,
+            "bundle": bundle,
+            "created_board": created_new,
+            "cycler": cycler,
+            "uploads": uploads,
+            "nam_target": nam_target,
+            "snapshots": snapshot_results,
+            "verification": verified,
+            "backup": backup,
+            "current_before": current_before,
+            "restored_board": restored,
+            "nam_levels": base_levels,
+            "cv_mode": cv_mode,
+            "updated_utc": _utc_now(),
+        }
+    except Exception as e:
+        rollback = {"restored_board": None, "removed_board": False}
+        try:
+            if created_new and bundle:
+                _request(opener, "GET", base + "/pedalboard/remove/?bundlepath=" + urllib.parse.quote(bundle, safe="/"), timeout=60)
+                rollback["removed_board"] = True
+            if current_before:
+                _load_board(base, current_before, opener)
+                rollback["restored_board"] = current_before
+        except Exception as re:
+            rollback["error"] = str(re)
+        rehearsal["last_failure"] = {
+            "error": str(e), "rollback": rollback, "backup": backup, "updated_utc": _utc_now(),
+        }
+        try:
+            _save_state(song_dir, state)
+        except OSError:
+            pass
+        raise PipelineError("%s (rollback: %r)" % (e, rollback))
+
+
+def cmd_rehearsal(args):
+    song_dir = _song_dir(args)
+    state = _load_state(song_dir)
+    song_title = getattr(args, "song")
+    base, file_base, hostname = _pistomp_hosts(args)
+    opener = _opener()
+    dry = bool(getattr(args, "dry_run", False))
+    if getattr(args, "rollback", False):
+        deploy = (state.get("rehearsal") or {}).get("deploy") or {}
+        target = getattr(args, "rollback_board", None) or deploy.get("current_before")
+        if not target:
+            raise PipelineError("no previous board recorded in practice.json; pass --rollback-board <bundle path>")
+        if dry:
+            print("dry-run: would load previous board %s" % target)
+            return {"restored_board": target, "dry_run": True}
+        _load_board(base, target, opener)
+        status, _, cur = _request(opener, "GET", base + "/pedalboard/current", timeout=20)
+        current = cur.decode("utf-8", "replace").strip() if status == 200 else ""
+        if current != target:
+            raise PipelineError("rollback load left current board at %r instead of %r" % (current, target))
+        deploy["rolled_back_board"] = target
+        deploy["rolled_back_utc"] = _utc_now()
+        _save_state(song_dir, state)
+        print("Rolled back current board to %s" % target)
+        return {"restored_board": target}
+    job_id = getattr(args, "job", None) or state.get("job_id")
+    if not job_id:
+        raise PipelineError("no job id in practice.json; run split first or pass --job <id>")
+    stemdeck = _stemdeck_base(args)
+    job = _get_job(stemdeck, job_id)
+    if job.get("status") != "done":
+        raise PipelineError("StemDeck job %s is %s; rehearsal needs a done job" % (job_id, job.get("status")))
+    nam_path = _resolve_nam(args, song_dir, state)
+    sections_path_arg = getattr(args, "sections", None) or "sections.json"
+    sections_path = sections_path_arg if os.path.isabs(sections_path_arg) else os.path.join(song_dir, sections_path_arg)
+    sections = []
+    if getattr(args, "section", None):
+        sections = _read_sections_doc(sections_path)
+    beat_url = "%s/api/jobs/%s/beats" % (stemdeck, urllib.parse.quote(job_id, safe=""))
+    grid_doc = _json_request(opener, "GET", beat_url, timeout=30)
+    _bar_grid(grid_doc, job.get("duration"))
+    wanted_sections = []
+    for name in getattr(args, "section", None) or []:
+        wanted_sections.append(_find_named_section(sections, name))
+    if dry:
+        print("dry-run: would use StemDeck job %s and NAM %s" % (job_id, nam_path))
+        _ensure_export_stems(song_dir, song_title, state, job_id, job, stemdeck, opener,
+                             dry=True, ffprobe=getattr(args, "ffprobe", None))
+        print("dry-run: would assemble whole-song set%s and deploy board %r" % (
+            " plus section sets" if wanted_sections else "", REHEARSAL_BOARD_TITLE))
+        return {"dry_run": True, "job_id": job_id, "board": REHEARSAL_BOARD_TITLE}
+    stem_info = _ensure_export_stems(song_dir, song_title, state, job_id, job, stemdeck, opener,
+                                     dry=False, ffprobe=getattr(args, "ffprobe", None))
+    plans = [{"section": None}]
+    for section in wanted_sections:
+        plans.append({"section": section})
+    built = []
+    for item in plans:
+        section = item["section"]
+        plan = _plan_rehearsal_set(
+            song_title, _bar_grid(grid_doc, job.get("duration")), stem_info["sample_rate"],
+            stem_info["channels"], stem_info["frames"], section=section)
+        entry = _assemble_rehearsal_set(
+            song_dir, song_title, state, job_id, stem_info, plan, section=section,
+            ffmpeg=getattr(args, "ffmpeg", None), ffprobe=getattr(args, "ffprobe", None))
+        built.append((entry, plan))
+    entries = [entry for entry, _plan in built]
+    rehearsal = state.setdefault("rehearsal", {})
+    rehearsal["song"] = song_title
+    rehearsal["job_id"] = job_id
+    rehearsal["explicit_sections"] = [section["name"] for section in wanted_sections]
+    rehearsal["last_set"] = entries[0]["key"] if entries else None
+    rehearsal["updated_utc"] = _utc_now()
+    _save_state(song_dir, state)
+    print("Saved rehearsal assembly state to %s" % _state_path(song_dir))
+    deploy = _deploy_rehearsal(song_dir, song_title, state, entries, args, nam_path, base, file_base, hostname, opener)
+    for entry in entries:
+        sets = rehearsal.setdefault("sets", {})
+        sets[entry["key"]] = entry
+    rehearsal["deploy"] = deploy
+    rehearsal["nam_levels"] = deploy.get("nam_levels")
+    rehearsal["updated_utc"] = _utc_now()
+    _save_state(song_dir, state)
+    print("Rehearsal deploy complete; state saved to %s" % _state_path(song_dir))
+    return {"board": deploy["board"], "bundle": deploy["bundle"], "snapshots": deploy["snapshots"]}
+
+
+def _run_practice_stages(args, sections_optional_missing=False):
     common = argparse.Namespace(
         song=args.song,
         songs_dir=args.songs_dir,
@@ -3071,11 +4779,20 @@ def cmd_practice(args):
     split_args.cancel = False
     cmd_split(split_args)
 
+    table_arg = getattr(args, "table", None) or "sections.txt"
+    sections_args = argparse.Namespace(**vars(common))
+    sections_args.table = table_arg
     if getattr(args, "skip_sections", False):
         print("Skipping sections stage (--skip-sections).")
+    elif sections_optional_missing and not getattr(args, "table_explicit", False):
+        song_dir = _song_dir(args)
+        table_path = table_arg if os.path.isabs(table_arg) else os.path.join(song_dir, table_arg)
+        if not os.path.isfile(table_path):
+            print("Skipping sections stage: no sections table at %s (create sections.txt and run sections later)."
+                  % table_path)
+        else:
+            cmd_sections(sections_args)
     else:
-        sections_args = argparse.Namespace(**vars(common))
-        sections_args.table = getattr(args, "table", None) or "sections.txt"
         cmd_sections(sections_args)
 
     backing_args = argparse.Namespace(**vars(common))
@@ -3089,6 +4806,93 @@ def cmd_practice(args):
     deploy_args.pistomp = getattr(args, "pistomp", None)
     deploy_args.backups_dir = getattr(args, "backups_dir", None)
     cmd_deploy(deploy_args)
+
+
+def cmd_practice(args):
+    _run_practice_stages(args, sections_optional_missing=False)
+
+
+def cmd_youtube(args):
+    url = (getattr(args, "url", None) or "").strip()
+    song = (getattr(args, "song", None) or "").strip()
+    if not re.match(r"^https?://", url, re.I):
+        raise PipelineError(
+            "youtube needs a URL as the first argument, for example https://www.youtube.com/watch?v=...")
+    if not song:
+        raise PipelineError('youtube needs an "Artist - Song" string as the second argument')
+    dry = bool(getattr(args, "dry_run", False))
+    songs_dir = getattr(args, "songs_dir", None) or DEFAULT_SONGS_DIR
+    song_dir = song if os.path.isabs(song) else os.path.join(songs_dir, clean_name(song))
+    stemdeck = _stemdeck_base(args)
+    opener = _opener()
+    settings = None
+    configured = None
+    try:
+        settings = _get_stemdeck_settings(stemdeck, opener)
+    except PipelineError:
+        if not dry:
+            raise
+        print("dry-run: StemDeck is not answering at %s; the real run needs it for cookies_file and the job."
+              % stemdeck)
+    if isinstance(settings, dict):
+        configured = settings.get("cookies_file")
+        if settings.get("online_sources") is False:
+            print("Warning: StemDeck online sources are off; enable Online search and link import under Experimental.")
+    requested = getattr(args, "cookies", None)
+    if requested:
+        cookies_path = os.path.abspath(os.path.expanduser(requested))
+    elif configured:
+        cookies_path = os.path.abspath(configured)
+    else:
+        cookies_path = os.path.abspath(DEFAULT_COOKIES_FILE)
+    profile = (getattr(args, "browser", None) or DEFAULT_FIREFOX_PROFILE).strip()
+    if dry:
+        try:
+            resolved_spec, resolved_dir = _resolve_browser_cookie_spec(profile)
+            if resolved_dir:
+                print("dry-run: browser profile %s resolves to %s" % (profile, resolved_dir))
+            print("dry-run: would refresh cookies via yt-dlp --cookies-from-browser %s --cookies %s"
+                  % (resolved_spec if resolved_dir else profile, cookies_path))
+        except PipelineError as e:
+            print("dry-run: %s" % e)
+        if not configured or not _same_path(configured, cookies_path):
+            print("dry-run: would set StemDeck cookies_file from %s to %s"
+                  % (configured or "(empty)", cookies_path))
+        else:
+            print("dry-run: StemDeck cookies_file already points to %s" % configured)
+    else:
+        _refresh_cookies(profile, cookies_path)
+        _set_stemdeck_cookie_file(stemdeck, cookies_path, opener=opener, dry_run=False)
+    if not os.path.isdir(song_dir):
+        if dry:
+            print("dry-run: would create song folder %s" % song_dir)
+            print("dry-run: would submit URL %s to StemDeck and run split, sections (when a table exists), backing and deploy for %r"
+                  % (url, song))
+            return
+        os.makedirs(os.path.join(song_dir, "tone", "alternates"), exist_ok=True)
+        os.makedirs(os.path.join(song_dir, "stems"), exist_ok=True)
+        print("Created song folder: %s" % song_dir)
+    practice_args = argparse.Namespace(
+        song=song,
+        songs_dir=songs_dir,
+        stemdeck=stemdeck,
+        dry_run=dry,
+        job=getattr(args, "job", None),
+        timeout=getattr(args, "timeout", 7200),
+        poll=getattr(args, "poll", 2.0),
+        audio=None,
+        url=url,
+        table=getattr(args, "table", None) or "sections.txt",
+        table_explicit=getattr(args, "table", None) is not None,
+        skip_sections=bool(getattr(args, "skip_sections", False)),
+        omit=getattr(args, "omit", None) or [],
+        format=getattr(args, "format", None) or "flac",
+        nam=getattr(args, "nam", None),
+        backing=getattr(args, "backing", None),
+        pistomp=getattr(args, "pistomp", None),
+        backups_dir=getattr(args, "backups_dir", None),
+    )
+    _run_practice_stages(practice_args, sections_optional_missing=True)
 
 
 def main(argv=None):
@@ -3177,6 +4981,23 @@ def main(argv=None):
     q.add_argument("--songs-dir", default=songs_default)
     q.add_argument("--dry-run", action="store_true")
 
+    q = sub.add_parser("rehearsal", help="Build and deploy the Rehearsal Backing board on the Pi-Stomp")
+    q.add_argument("song")
+    q.add_argument("--job", help="StemDeck job id (default: recorded in practice.json)")
+    q.add_argument("--section", action="append", default=[], help="Section name from sections.json for a section set; repeatable")
+    q.add_argument("--sections", help="Path to sections.json (default: song folder's sections.json)")
+    q.add_argument("--nam", help="Amp capture .nam file (default: from pistomp.txt or practice.json)")
+    q.add_argument("--cycler-bundle", help="Stem Cycler aarch64 bundle archive when not already installed")
+    q.add_argument("--ffmpeg", help="ffmpeg executable for FLAC assembly")
+    q.add_argument("--ffprobe", help="ffprobe executable for audio probes")
+    q.add_argument("--rollback", action="store_true", help="Restore the previous current board recorded by the last deploy")
+    q.add_argument("--rollback-board", help="Board bundle path to restore with --rollback")
+    q.add_argument("--pistomp", default=PISTOMP_URL)
+    q.add_argument("--backups-dir", default=backups_default)
+    q.add_argument("--stemdeck", default=STEMDECK_URL)
+    q.add_argument("--songs-dir", default=songs_default)
+    q.add_argument("--dry-run", action="store_true")
+
     q = sub.add_parser("practice", help="Run split, sections, backing and deploy for one song")
     q.add_argument("song")
     q.add_argument("--audio")
@@ -3196,7 +5017,31 @@ def main(argv=None):
     q.add_argument("--poll", type=float, default=2.0)
     q.add_argument("--dry-run", action="store_true")
 
-    args = p.parse_args(argv)
+    q = sub.add_parser("youtube", help="Refresh cookies, import a YouTube URL and run the song workflow")
+    q.add_argument("url", help="YouTube URL to import in StemDeck")
+    q.add_argument("song", help='"Artist - Song" song name')
+    q.add_argument("--browser", default=DEFAULT_FIREFOX_PROFILE,
+                   help='Browser profile for yt-dlp --cookies-from-browser (default: "firefox:Bret Mogilefsky")')
+    q.add_argument("--cookies", help="Cookies file path (default: StemDeck cookies_file or C:\\StemDeck\\data\\cookies.txt)")
+    q.add_argument("--table", help="Section table inside the song folder (default: sections.txt; skipped when absent)")
+    q.add_argument("--job", help="StemDeck job id (default: recorded in practice.json)")
+    q.add_argument("--omit", action="append", default=[], help="Extra stem to omit; repeatable (guitar is always omitted)")
+    q.add_argument("--format", choices=("flac", "mp3"), default="flac")
+    q.add_argument("--nam")
+    q.add_argument("--backing")
+    q.add_argument("--pistomp", default=PISTOMP_URL)
+    q.add_argument("--backups-dir", default=backups_default)
+    q.add_argument("--skip-sections", action="store_true")
+    q.add_argument("--stemdeck", default=STEMDECK_URL)
+    q.add_argument("--songs-dir", default=songs_default)
+    q.add_argument("--timeout", type=int, default=7200)
+    q.add_argument("--poll", type=float, default=2.0)
+    q.add_argument("--dry-run", action="store_true")
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and re.match(r"^https?://", raw_argv[0], re.I):
+        raw_argv = ["youtube"] + raw_argv
+    args = p.parse_args(raw_argv)
     try:
         if args.cmd == "lookup":
             print_rig(toneadapt_lookup(args.url))
@@ -3216,8 +5061,12 @@ def main(argv=None):
             cmd_section(args)
         elif args.cmd == "desktop":
             cmd_desktop(args)
+        elif args.cmd == "rehearsal":
+            cmd_rehearsal(args)
         elif args.cmd == "practice":
             cmd_practice(args)
+        elif args.cmd == "youtube":
+            cmd_youtube(args)
     except PipelineError as e:
         print("Error: %s" % e, file=sys.stderr)
         raise SystemExit(1)
