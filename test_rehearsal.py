@@ -846,7 +846,7 @@ class CvFallbackTests(unittest.TestCase):
                 continue
             else:
                 active[target] = payload
-        self.assertEqual(len(active), 11)
+        self.assertEqual(len(active), 15)
         for inst in ("drums", "bass", "vocals", "click"):
             bypass = active["/graph/%s/:bypass" % inst]
             self.assertEqual(bypass["uri"], "/cv/graph/cycler/run")
@@ -860,16 +860,26 @@ class CvFallbackTests(unittest.TestCase):
             volume = active["/graph/%s/volume" % inst]
             self.assertEqual(volume["uri"], "/cv/graph/cycler/" + gate)
             self.assertEqual((volume["minimum"], volume["maximum"]), (0.0, 100.0))
+        for port in gp.ANNOUNCER_INPUTS:
+            mapping = active["/graph/announcer/" + port]
+            self.assertEqual(mapping["uri"], "/cv/graph/cycler/" + port)
+            self.assertEqual((mapping["minimum"], mapping["maximum"]), (0.0, 1.0))
+            self.assertEqual(mapping["operationalMode"], "=")
+        self.assertNotIn("/graph/announcer/:bypass", active)
         # The enabled map for drums succeeded before bass was refused and must
         # be cleared rather than left beside the fallback bypass map.
         self.assertTrue(any(url.endswith("/graph/drums/enabled") and json.loads(data).get("uri") == "null"
                             for url, data in opener.calls if "/effect/parameter/address/" in url))
         maps = gp._rehearsal_cv_maps("enabled")
-        self.assertTrue(all(port == "enabled" for source, _l, _i, port, *_rest in maps if source == "run"))
+        self.assertTrue(all(
+            port == ("run" if instance == gp.ANNOUNCER_INSTANCE else "enabled")
+            for source, _l, instance, port, *_rest in maps if source == "run"))
 
 
 def _fallback_bundle_bytes(title="Whole - Rehearsal - Test Song", cv_mode="bypass", bypassed=True, seek=100.0,
-                           leading_snapshots=None, flips=None, ttl_flips=None):
+                           leading_snapshots=None, flips=None, ttl_flips=None,
+                           announcer_volume=100.0, announcer_bypassed=False, include_announcer=True,
+                           ttl_announcer=True, announcer_arcs=True):
     names = ("drums", "bass", "vocals", "click")
     targets = {name: "/home/pistomp/data/user-files/Audio Tracks/test-%s.flac" % name for name in names}
     nam_target = "/home/pistomp/data/user-files/NAM Models/test.nam"
@@ -886,6 +896,12 @@ def _fallback_bundle_bytes(title="Whole - Rehearsal - Test Song", cv_mode="bypas
     if flips:
         flip_ports.update(flips)
     data["cycler"] = {"ports": dict({"tag": 7.0, "next": 0.5}, **flip_ports)}
+    if include_announcer:
+        data["announcer"] = {
+            "ports": {"run": 0.0, "gate_bass": 1.0, "gate_drums": 1.0,
+                      "gate_vocals": 1.0, "volume": announcer_volume},
+            "bypassed": announcer_bypassed,
+        }
     snapshots = {"snapshots": list(leading_snapshots or []) + [
         {"name": title, "data": data},
     ]}
@@ -900,12 +916,17 @@ def _fallback_bundle_bytes(title="Whole - Rehearsal - Test Song", cv_mode="bypas
         '<nam> lv2:prototype <%s> .' % gp.NAM_URI,
         '<cycler> lv2:prototype <%s> .' % gp.STEM_CYCLER_URI,
     ]
+    if ttl_announcer:
+        ttl_lines.append('<announcer> lv2:prototype <%s> .' % gp.ANNOUNCER_URI)
     for name in names:
         ttl_lines.append('<%s> lv2:prototype <%s> .' % (name, gp.AUDIOFILE_PLUS_URI))
     arcs = [("capture_1", "nam/input"), ("nam/output", "playback_1"), ("nam/output", "playback_2")]
     for name in names:
         arcs.append((name + "/lv2_audio_out_1", "playback_1"))
         arcs.append((name + "/lv2_audio_out_2", "playback_2"))
+    if announcer_arcs:
+        arcs.append(("announcer/out_l", "playback_1"))
+        arcs.append(("announcer/out_r", "playback_2"))
     for src, dst in arcs:
         ttl_lines.append("ingen:tail <%s> ; ingen:head <%s> ." % (src, dst))
     ttl_lines.append(
@@ -1339,3 +1360,186 @@ class StemCyclerInstallTests(unittest.TestCase):
         self.assertEqual(len(bash_runs), 1)
         self.assertEqual(bash_runs[0][1], lv2_dir)
         self.assertEqual(bash_runs[0][2].get("ENGINE"), "docker")
+
+
+def _announcer_info(version="1.0", inputs=None, outputs=None, valid=True, binary=True):
+    control_in = [{"symbol": symbol} for symbol in (
+        "run", "gate_bass", "gate_drums", "gate_vocals", "volume") if inputs is None or symbol in inputs]
+    audio_out = [{"symbol": symbol} for symbol in ("out_l", "out_r") if outputs is None or symbol in outputs]
+    return {
+        "valid": valid, "uri": gp.ANNOUNCER_URI,
+        "binary": "/home/pistomp/.lv2/stem-announcer.lv2/stem-announcer.so" if binary else "",
+        "version": version,
+        "ports": {
+            "control": {"input": control_in, "output": []},
+            "audio": {"input": [], "output": audio_out},
+        },
+    }
+
+
+def _announcer_archive_bytes(missing=None, extra=None):
+    out = io.BytesIO()
+    expected = list(gp._announcer_archive_entries())
+    if extra:
+        expected.extend(extra)
+    with tarfile.open(fileobj=out, mode="w:gz") as tf:
+        for rel in expected:
+            if rel == missing:
+                continue
+            payload = b"announcer fixture"
+            info = tarfile.TarInfo(rel)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+    return out.getvalue()
+
+
+class _AnnouncerInstallOpener:
+    def __init__(self, before, after):
+        self.before = before
+        self.after = after
+        self.installed = False
+        self.calls = []
+
+    def open(self, req, timeout=600):
+        self.calls.append((req.method, req.full_url, req.data))
+        if "/effect/install/" in req.full_url and req.method == "POST":
+            self.installed = True
+            payload = {"ok": True, "result": {"ok": True, "installed": [gp.ANNOUNCER_URI]}}
+            return _RehearsalRecordingResponse(200, json.dumps(payload).encode("utf-8"))
+        if "/effect/get" in req.full_url:
+            info = self.after if self.installed else self.before
+            return _RehearsalRecordingResponse(200, json.dumps(info).encode("utf-8"))
+        return _RehearsalRecordingResponse(404, b"not found")
+
+
+class AnnouncerInstallTests(unittest.TestCase):
+    def test_missing_predicate_requires_binary_ports_and_version(self):
+        self.assertEqual(gp._announcer_missing({}), ["valid binary"])
+        self.assertEqual(gp._announcer_missing(_announcer_info(valid=False)), ["valid binary"])
+        self.assertEqual(gp._announcer_missing(_announcer_info(binary=False)), ["valid binary"])
+        missing = gp._announcer_missing(_announcer_info(
+            version="0.9", inputs={"run"}, outputs={"out_l"}))
+        self.assertEqual(missing, [
+            "port gate_bass", "port gate_drums", "port gate_vocals", "port volume",
+            "audio output out_r", "version 1.0.0 (got '0.9')",
+        ])
+        self.assertEqual(gp._announcer_missing(_announcer_info()), [])
+        self.assertEqual(gp._announcer_missing(_announcer_info(version="1.0.0")), [])
+
+    def test_installs_missing_announcer_bundle(self):
+        with tempfile.NamedTemporaryFile(prefix="stem-announcer-", suffix=".tar.gz", delete=False) as fh:
+            fh.write(_announcer_archive_bytes())
+            archive = fh.name
+        self.addCleanup(os.remove, archive)
+        opener = _AnnouncerInstallOpener(
+            _announcer_info(version="0.9"), _announcer_info(version="1.0"))
+        result = gp._ensure_announcer_installed(
+            "http://pistomp.invalid", opener, HERE, bundle_path=archive)
+        self.assertTrue(result["installed"])
+        self.assertEqual(result["version"], "1.0")
+        installs = [url for method, url, _data in opener.calls
+                    if method == "POST" and "/effect/install/" in url]
+        self.assertEqual(installs, ["http://pistomp.invalid/effect/install/"])
+
+    def test_current_announcer_skips_install(self):
+        opener = _AnnouncerInstallOpener(_announcer_info(), _announcer_info())
+        result = gp._ensure_announcer_installed(
+            "http://pistomp.invalid", opener, HERE, bundle_path="not-used")
+        self.assertFalse(result["installed"])
+        self.assertEqual(result["version"], "1.0")
+        self.assertFalse(any("/effect/install/" in url for _m, url, _d in opener.calls))
+
+    def test_archive_validation_requires_all_eight_clips(self):
+        with tempfile.NamedTemporaryFile(prefix="stem-announcer-", suffix=".tar.gz", delete=False) as fh:
+            fh.write(_announcer_archive_bytes())
+            good = fh.name
+        with tempfile.NamedTemporaryFile(prefix="stem-announcer-bad-", suffix=".tar.gz", delete=False) as fh:
+            fh.write(_announcer_archive_bytes(missing="stem-announcer.lv2/clips/state7.wav"))
+            bad = fh.name
+        self.addCleanup(os.remove, good)
+        self.addCleanup(os.remove, bad)
+        gp._validate_announcer_archive(good)
+        with self.assertRaises(gp.PipelineError) as ctx:
+            gp._validate_announcer_archive(bad)
+        self.assertIn("clips/state7.wav", str(ctx.exception))
+
+    def test_install_rejects_archive_missing_a_clip_before_upload(self):
+        with tempfile.NamedTemporaryFile(prefix="stem-announcer-bad-", suffix=".tar.gz", delete=False) as fh:
+            fh.write(_announcer_archive_bytes(missing="stem-announcer.lv2/clips/state0.wav"))
+            bad = fh.name
+        self.addCleanup(os.remove, bad)
+        opener = _AnnouncerInstallOpener(_announcer_info(version="0.9"), _announcer_info())
+        with self.assertRaises(gp.PipelineError) as ctx:
+            gp._ensure_announcer_installed(
+                "http://pistomp.invalid", opener, HERE, bundle_path=bad)
+        self.assertIn("clips/state0.wav", str(ctx.exception))
+        self.assertFalse(any("/effect/install/" in url for _m, url, _d in opener.calls))
+
+
+class AnnouncerVerifyTests(unittest.TestCase):
+    def _verify(self, payload, cv_mode="enabled"):
+        _data, entry, nam_target, levels = _fallback_bundle_bytes(cv_mode=cv_mode, bypassed=cv_mode != "enabled")
+        return gp._verify_rehearsal_bundle(
+            "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+            [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode=cv_mode)
+
+    def test_verify_requires_announcer_plugin_data_and_wiring(self):
+        payload, entry, nam_target, levels = _fallback_bundle_bytes(cv_mode="enabled", bypassed=False)
+        verified = gp._verify_rehearsal_bundle(
+            "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+            [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
+        self.assertIn("announcer/out_l -> playback_1", verified["connections"])
+        self.assertIn("announcer/out_r -> playback_2", verified["connections"])
+        self.assertIn("/cv/graph/cycler/run", verified["cycler_cv_maps"])
+        cases = [
+            ({"include_announcer": False}, "lacks plugin data announcer"),
+            ({"announcer_volume": 50.0}, "announcer volume is 50.0, expected 100.0"),
+            ({"announcer_bypassed": True}, "announcer bypassed is True, expected False"),
+            ({"ttl_announcer": False}, "missing Stem Announcer plugin prototype"),
+            ({"announcer_arcs": False}, "missing connection announcer/out_l -> playback_1"),
+        ]
+        for kwargs, expected in cases:
+            payload, entry, nam_target, levels = _fallback_bundle_bytes(
+                cv_mode="enabled", bypassed=False, **kwargs)
+            with self.assertRaises(gp.PipelineError) as ctx:
+                gp._verify_rehearsal_bundle(
+                    "http://pistomp.invalid",
+                    "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                    [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
+            self.assertIn(expected, str(ctx.exception))
+
+    def test_verify_rejects_addressings_without_announcer_maps(self):
+        payload, entry, nam_target, levels = _fallback_bundle_bytes(cv_mode="enabled", bypassed=False)
+        # Drop the announcer run map from the saved addressings.json.
+        tf = tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz")
+        files = {name: tf.extractfile(name).read() for name in tf.getnames()}
+        tf.close()
+        addr_name = next(name for name in files if name.endswith("addressings.json"))
+        addr = json.loads(files[addr_name].decode("utf-8"))
+        addr["/cv/graph/cycler/run"]["addrs"] = [
+            row for row in addr["/cv/graph/cycler/run"]["addrs"] if row["instance"] != "announcer"]
+        files[addr_name] = json.dumps(addr).encode("utf-8")
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz") as archive:
+            for name, data in files.items():
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                archive.addfile(info, io.BytesIO(data))
+        with self.assertRaises(gp.PipelineError) as ctx:
+            gp._verify_rehearsal_bundle(
+                "http://pistomp.invalid",
+                "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                [entry], nam_target, levels, _PackBundleOpener(out.getvalue()), cv_mode="enabled")
+        self.assertIn("/cv/graph/cycler/run lacks mapping", str(ctx.exception))
+
+
+class AnnouncerStateParserTests(unittest.TestCase):
+    def test_parser_reads_announcer_port_and_uri(self):
+        parsed = gp._parse_rehearsal_state([
+            "add /graph/announcer urn:mogul:stem-announcer 950.0 380.0 0 1.0 0 label 0 0",
+            "param_set /graph/announcer volume 100.0",
+            "param_set /graph/announcer run 0.0",
+        ])
+        self.assertEqual(parsed["announcer"]["uri"], gp.ANNOUNCER_URI)
+        self.assertEqual(parsed["announcer"]["ports"]["volume"], 100.0)
+        self.assertEqual(parsed["announcer"]["ports"]["run"], 0.0)
