@@ -1,0 +1,87 @@
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix doap: <http://usefulinc.com/ns/doap#> .
+@prefix mod:  <http://moddevices.com/ns/mod#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+
+<urn:mogul:stem-announcer>
+	a lv2:Plugin, mod:AudioEffectPlugin ;
+	doap:name "Stem Announcer" ;
+	lv2:minorVersion 1 ;
+	lv2:microVersion 0 ;
+
+	rdfs:comment """
+Announce the Stem Cycler mix state with eight pre-rendered voice clips
+bundled in clips/state0.wav through clips/state7.wav. Run and the three stem
+gate inputs read 0..1 control voltages: run at or below 0.5 means state 000;
+run above 0.5 decodes gate bass (MSB), gate drums and gate vocals (LSB) into
+states 1 to 7 in Stem Cycler order. A new state stops any clip playing and
+plays the matching clip once in both audio outputs, scaled by Volume (0 to
+100, default 100). The first block after activation records the current state
+without playing, so loading a parked board stays silent; a candidate state
+must hold for about 1 ms before it announces, skipping a one-sample transient
+while two gate ramps cross 0.5. The clips are 44.1 kHz 16-bit mono WAV speech
+rendered ahead of time on a PC; no speech engine runs on the device. State 0
+says "All off", state 1 "Drums on, bass on, vocals on", state 2 "Drums on,
+bass on, vocals off", state 3 "Drums off, bass on, vocals on", state 4 "Drums
+off, bass on, vocals off", state 5 "Drums on, bass off, vocals on", state 6
+"Drums on, bass off, vocals off" and state 7 "Drums off, bass off, vocals on".
+""" ;
+
+	lv2:port
+	[
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 0 ;
+		lv2:symbol "run" ;
+		lv2:name "Run" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 1.0 ;
+	],
+	[
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 1 ;
+		lv2:symbol "gate_bass" ;
+		lv2:name "Gate Bass" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 1.0 ;
+	],
+	[
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 2 ;
+		lv2:symbol "gate_drums" ;
+		lv2:name "Gate Drums" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 1.0 ;
+	],
+	[
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 3 ;
+		lv2:symbol "gate_vocals" ;
+		lv2:name "Gate Vocals" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 1.0 ;
+	],
+	[
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 4 ;
+		lv2:symbol "volume" ;
+		lv2:name "Volume" ;
+		lv2:default 100.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 100.0 ;
+	],
+	[
+		a lv2:AudioPort, lv2:OutputPort ;
+		lv2:index 5 ;
+		lv2:symbol "out_l" ;
+		lv2:name "Out Left" ;
+	],
+	[
+		a lv2:AudioPort, lv2:OutputPort ;
+		lv2:index 6 ;
+		lv2:symbol "out_r" ;
+		lv2:name "Out Right" ;
+	] .

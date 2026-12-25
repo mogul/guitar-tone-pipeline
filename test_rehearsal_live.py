@@ -869,9 +869,11 @@ def reboot_persist(base, opener, state, host, cv_mode="enabled", timeout=240.0):
             boards = gp._json_request(opener, "GET", base + "/pedalboard/list", timeout=15)
             effects = {
                 "stem-cycler": _effect_status(base, opener, gp.STEM_CYCLER_URI),
+                "stem-announcer": _effect_status(base, opener, gp.ANNOUNCER_URI),
                 "audiofile-plus": _effect_status(base, opener, gp.AUDIOFILE_PLUS_URI),
             }
-            if effects["stem-cycler"]["valid"] and effects["audiofile-plus"]["valid"]:
+            if (effects["stem-cycler"]["valid"] and effects["stem-announcer"]["valid"]
+                    and effects["audiofile-plus"]["valid"]):
                 break
             last_ready_error = "effects not ready: %r" % (effects,)
         except gp.PipelineError as e:
@@ -882,6 +884,9 @@ def reboot_persist(base, opener, state, host, cv_mode="enabled", timeout=240.0):
     if not str(effects["stem-cycler"].get("version") or "").startswith("1.2"):
         raise AssertionError("Stem Cycler version after reboot is %r, expected 1.2" % (
             effects["stem-cycler"].get("version"),))
+    if not str(effects["stem-announcer"].get("version") or "").startswith("1.0"):
+        raise AssertionError("Stem Announcer version after reboot is %r, expected 1.0" % (
+            effects["stem-announcer"].get("version"),))
     board = next((b for b in boards if b.get("title") == gp.REHEARSAL_BOARD_TITLE), None)
     if not board or board.get("broken"):
         raise AssertionError("Rehearsal Backing board missing or broken after reboot: %r" % (board,))

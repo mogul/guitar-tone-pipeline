@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Look up a song's rig on ToneAdapt, search Tone3000 captures, add a song folder,
-and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.28.0.
+and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.29.0.
 
 Stdlib only so it runs with the Python already on the Windows PC. No account is
 used: ToneAdapt community pages and Tone3000's public capture endpoints answer
@@ -37,8 +37,8 @@ Commands:
                                               workflow (also accepted as just <url> "<Artist - Title>").
   rehearsal "<Artist - Title>" [--section NAME ...] [--sections FILE]
                                               Build and deploy the Rehearsal Backing board with four
-                                              Audio File Plus players and the Stem Cycler; --rollback
-                                              restores the previous current board.
+                                              Audio File Plus players, the Stem Cycler and the Stem
+                                              Announcer; --rollback restores the previous current board.
   All workflow stages accept --dry-run; per-song state lives in practice.json.
 """
 
@@ -373,6 +373,11 @@ STEM_CYCLER_URI = "urn:mogul:stem-cycler"
 STEM_CYCLER_INSTANCE = "/graph/cycler"
 STEM_CYCLER_FLIPS = ("flip_bass", "flip_drums", "flip_vocals")
 STEM_CYCLER_FLIP_NEUTRAL = 0.5
+ANNOUNCER_URI = "urn:mogul:stem-announcer"
+ANNOUNCER_INSTANCE = "/graph/announcer"
+ANNOUNCER_INPUTS = ("run", "gate_bass", "gate_drums", "gate_vocals")
+ANNOUNCER_AUDIO_OUTPUTS = ("out_l", "out_r")
+ANNOUNCER_VOLUME = 100.0
 REHEARSAL_STEMS = ("drums", "bass", "vocals")
 REHEARSAL_PLAYERS = (
     ("drums", "/graph/drums"),
@@ -392,6 +397,10 @@ REHEARSAL_CV_MAPS = (
     ("gate_bass", "Gate Bass", "/graph/bass", "volume", 0.0, 100.0, 100.0),
     ("gate_drums", "Gate Drums", "/graph/drums", "volume", 0.0, 100.0, 100.0),
     ("gate_vocals", "Gate Vocals", "/graph/vocals", "volume", 0.0, 100.0, 100.0),
+    ("run", "Run", ANNOUNCER_INSTANCE, "run", 0.0, 1.0, 0.0),
+    ("gate_bass", "Gate Bass", ANNOUNCER_INSTANCE, "gate_bass", 0.0, 1.0, 0.0),
+    ("gate_drums", "Gate Drums", ANNOUNCER_INSTANCE, "gate_drums", 0.0, 1.0, 0.0),
+    ("gate_vocals", "Gate Vocals", ANNOUNCER_INSTANCE, "gate_vocals", 0.0, 1.0, 0.0),
 )
 REHEARSAL_COUNTIN = {"source": "generated", "repeat": "first-start", "section": "before-section"}
 GUARD_SECONDS = 0.25
@@ -5054,8 +5063,65 @@ def _stem_cycler_missing(info):
     return missing
 
 
+def _announcer_missing(info):
+    """Return what the installed Stem Announcer lacks for the rehearsal board."""
+    if not isinstance(info, dict) or not info.get("valid") or not info.get("binary"):
+        return ["valid binary"]
+    missing = []
+    ports = info.get("ports") or {}
+    control = ports.get("control") or {}
+    audio = ports.get("audio") or {}
+    inputs = {p.get("symbol") for p in (control.get("input") or []) if isinstance(p, dict)}
+    outputs = {p.get("symbol") for p in (audio.get("output") or []) if isinstance(p, dict)}
+    for symbol in ANNOUNCER_INPUTS + ("volume",):
+        if symbol not in inputs:
+            missing.append("port %s" % symbol)
+    for symbol in ANNOUNCER_AUDIO_OUTPUTS:
+        if symbol not in outputs:
+            missing.append("audio output %s" % symbol)
+    version = str(info.get("version") or "").strip()
+    if version not in ("1.0", "1.0.0"):
+        missing.append("version 1.0.0 (got %r)" % version)
+    return missing
+
+
+def _announcer_archive_entries():
+    return ["stem-announcer.lv2/manifest.ttl", "stem-announcer.lv2/stem-announcer.ttl",
+            "stem-announcer.lv2/stem-announcer.so"] + [
+                "stem-announcer.lv2/clips/state%d.wav" % index for index in range(8)]
+
+
+def _validate_announcer_archive(archive):
+    try:
+        with tarfile.open(archive, "r:gz") as tf:
+            names = set(tf.getnames())
+    except (OSError, tarfile.TarError) as e:
+        raise PipelineError("Stem Announcer bundle archive is unreadable: %s" % e)
+    missing = [entry for entry in _announcer_archive_entries() if entry not in names]
+    if missing:
+        raise PipelineError("Stem Announcer bundle archive lacks %s" % ", ".join(missing))
+
+
 def _ensure_stem_cycler_installed(base, opener, repo_dir, bundle_path=None):
-    url = base + "/effect/get?uri=" + urllib.parse.quote(STEM_CYCLER_URI, safe="")
+    return _ensure_lv2_plugin_installed(
+        base, opener, repo_dir, uri=STEM_CYCLER_URI, missing_fn=_stem_cycler_missing,
+        label="Stem Cycler", folder="stem-cycler.lv2",
+        archive_name="stem-cycler.lv2.tar.gz", build_script="build-aarch64.sh",
+        bundle_path=bundle_path)
+
+
+def _ensure_announcer_installed(base, opener, repo_dir, bundle_path=None):
+    return _ensure_lv2_plugin_installed(
+        base, opener, repo_dir, uri=ANNOUNCER_URI, missing_fn=_announcer_missing,
+        label="Stem Announcer", folder="stem-announcer.lv2",
+        archive_name="stem-announcer.lv2.tar.gz", build_script="build-aarch64.sh",
+        bundle_path=bundle_path, validate_archive=_validate_announcer_archive)
+
+
+def _ensure_lv2_plugin_installed(base, opener, repo_dir, uri, missing_fn, label,
+                                  folder, archive_name, build_script, bundle_path=None,
+                                  validate_archive=None):
+    url = base + "/effect/get?uri=" + urllib.parse.quote(uri, safe="")
     status, _, body = _request(opener, "GET", url, timeout=30)
     installed = {}
     if status == 200:
@@ -5063,31 +5129,32 @@ def _ensure_stem_cycler_installed(base, opener, repo_dir, bundle_path=None):
             installed = json.loads(body.decode("utf-8"))
         except ValueError:
             installed = {}
-    missing = _stem_cycler_missing(installed)
+    missing = missing_fn(installed)
     if not missing:
         return {"installed": False, "binary": installed.get("binary"),
                 "version": installed.get("version"), "gui": installed.get("gui"),
                 "checked": True}
     if installed.get("valid") and installed.get("binary"):
-        print("Stem Cycler %s needs %s; installing the new bundle" % (
-            installed.get("version"), ", ".join(missing)))
+        print("%s %s needs %s; installing the new bundle" % (
+            label, installed.get("version"), ", ".join(missing)))
     if bundle_path:
         if not os.path.isfile(bundle_path):
-            raise PipelineError("Stem Cycler bundle not found: %s" % bundle_path)
+            raise PipelineError("%s bundle not found: %s" % (label, bundle_path))
         candidates = [bundle_path]
     else:
         candidates = [
-            os.path.join(repo_dir, "stem-cycler.lv2", "build", "stem-cycler.lv2.tar.gz"),
-            os.path.join(os.path.dirname(repo_dir), "backups", "stem-cycler.lv2.tar.gz"),
-            os.path.join(DEFAULT_BACKUPS_DIR, "stem-cycler.lv2.tar.gz"),
+            os.path.join(repo_dir, folder, "build", archive_name),
+            os.path.join(os.path.dirname(repo_dir), "backups", archive_name),
+            os.path.join(DEFAULT_BACKUPS_DIR, archive_name),
         ]
     archive = next((path for path in candidates if path and os.path.isfile(path)), None)
     built_now = False
     if archive is None:
-        archive = os.path.join(repo_dir, "stem-cycler.lv2", "build", "stem-cycler.lv2.tar.gz")
-        script = os.path.join(repo_dir, "stem-cycler.lv2", "build-aarch64.sh")
+        archive = os.path.join(repo_dir, folder, "build", archive_name)
+        script = os.path.join(repo_dir, folder, build_script)
         if not os.path.isfile(script):
-            raise PipelineError("Stem Cycler lacks the new bundle, no bundle archive was found, and build recipe not found: %s" % script)
+            raise PipelineError("%s lacks the new bundle, no bundle archive was found, and build recipe not found: %s" % (
+                label, script))
         env = os.environ.copy()
         # Name the engine that actually answers: build-aarch64.sh prefers podman
         # whenever it is installed, even if podman cannot reach a runtime.
@@ -5108,16 +5175,18 @@ def _ensure_stem_cycler_installed(base, opener, repo_dir, bundle_path=None):
                                    capture_output=True, timeout=60)
             if probe.returncode == 0:
                 env.setdefault("IMAGE", "localhost/carla-cross:bookworm")
-        print("Building Stem Cycler aarch64 bundle with %s" % script)
+        print("Building %s aarch64 bundle with %s" % (label, script))
         # Run the recipe by name: Git Bash mangles a Windows script path passed
         # to bash as C:\... into one unreadable argument.
-        proc = subprocess.run(["bash", "build-aarch64.sh"], cwd=os.path.join(repo_dir, "stem-cycler.lv2"), env=env,
+        proc = subprocess.run(["bash", build_script], cwd=os.path.join(repo_dir, folder), env=env,
                               capture_output=True, text=True, timeout=900)
         if proc.returncode != 0:
-            raise PipelineError("Stem Cycler build failed: %s" % (proc.stderr or proc.stdout)[-500:])
+            raise PipelineError("%s build failed: %s" % (label, (proc.stderr or proc.stdout)[-500:]))
         built_now = True
     if not os.path.isfile(archive):
-        raise PipelineError("Stem Cycler bundle archive not found: %s" % archive)
+        raise PipelineError("%s bundle archive not found: %s" % (label, archive))
+    if validate_archive is not None:
+        validate_archive(archive)
     with open(archive, "rb") as fh:
         data = fh.read()
     status, _, body = _request(
@@ -5129,8 +5198,8 @@ def _ensure_stem_cycler_installed(base, opener, repo_dir, bundle_path=None):
     except ValueError:
         reply = {}
     inner = reply.get("result") if isinstance(reply.get("result"), dict) else reply
-    if status != 200 or not reply.get("ok") or not inner.get("ok") or STEM_CYCLER_URI not in (inner.get("installed") or []):
-        raise PipelineError("Stem Cycler install failed: HTTP %s %s" % (status, text[:300]))
+    if status != 200 or not reply.get("ok") or not inner.get("ok") or uri not in (inner.get("installed") or []):
+        raise PipelineError("%s install failed: HTTP %s %s" % (label, status, text[:300]))
     info = None
     last = None
     for attempt in range(8):
@@ -5144,15 +5213,15 @@ def _ensure_stem_cycler_installed(base, opener, repo_dir, bundle_path=None):
         except ValueError:
             last = body[:200].decode("utf-8", "replace")
             continue
-        missing_after = _stem_cycler_missing(info)
+        missing_after = missing_fn(info)
         if not missing_after:
             break
         last = ", ".join(missing_after)
     if not info:
-        raise PipelineError("Stem Cycler has no effect/get reply after install: %s" % (last or "no reply"))
-    missing_after = _stem_cycler_missing(info)
+        raise PipelineError("%s has no effect/get reply after install: %s" % (label, last or "no reply"))
+    missing_after = missing_fn(info)
     if missing_after:
-        raise PipelineError("Stem Cycler is still missing %s after install" % ", ".join(missing_after))
+        raise PipelineError("%s is still missing %s after install" % (label, ", ".join(missing_after)))
     return {"installed": True, "built": built_now, "archive": archive,
             "archive_sha256": hashlib.sha256(data).hexdigest(),
             "binary": info.get("binary"), "version": info.get("version"),
@@ -5180,7 +5249,9 @@ def _connect_effect(base, opener, source, target):
 def _rehearsal_cv_maps(mode="enabled"):
     maps = []
     for source_sym, label, instance, port, minimum, maximum, value in REHEARSAL_CV_MAPS:
-        target_port = ":bypass" if mode == "bypass" and source_sym == "run" else port
+        # Only the players' Enabled port falls back to bypass; the announcer's
+        # own run input stays on run in both modes.
+        target_port = ":bypass" if mode == "bypass" and source_sym == "run" and port == "enabled" else port
         maps.append((source_sym, label, instance, target_port, minimum, maximum, value))
     return tuple(maps)
 
@@ -5270,8 +5341,10 @@ def _setup_rehearsal_cv(base, opener):
     return "bypass"
 
 
-def _parse_rehearsal_state(messages, players=REHEARSAL_PLAYERS, cycler=STEM_CYCLER_INSTANCE):
-    state = {"players": {}, "cycler": {"uri": None, "outputs": {}, "ports": {}, "parameters": {}}}
+def _parse_rehearsal_state(messages, players=REHEARSAL_PLAYERS, cycler=STEM_CYCLER_INSTANCE,
+                           announcer=ANNOUNCER_INSTANCE):
+    state = {"players": {}, "cycler": {"uri": None, "outputs": {}, "ports": {}, "parameters": {}},
+             "announcer": {"uri": None, "outputs": {}, "ports": {}, "parameters": {}}}
     for name, _instance in players:
         state["players"][name] = {"uri": None, "outputs": {}, "ports": {}, "parameters": {}}
     player_by_instance = {instance: name for name, instance in players}
@@ -5291,6 +5364,8 @@ def _parse_rehearsal_state(messages, players=REHEARSAL_PLAYERS, cycler=STEM_CYCL
                             pass
                 elif parts[1] == cycler:
                     state["cycler"]["uri"] = parts[2]
+                elif parts[1] == announcer:
+                    state["announcer"]["uri"] = parts[2]
             continue
         out = _parse_output_message(msg)
         if out and out[0] in player_by_instance:
@@ -5299,6 +5374,9 @@ def _parse_rehearsal_state(messages, players=REHEARSAL_PLAYERS, cycler=STEM_CYCL
         if out and out[0] == cycler:
             state["cycler"]["outputs"][out[1]] = out[2]
             continue
+        if out and out[0] == announcer:
+            state["announcer"]["outputs"][out[1]] = out[2]
+            continue
         patch = _parse_patch_message(msg)
         if patch:
             if patch["instance"] in player_by_instance:
@@ -5306,6 +5384,8 @@ def _parse_rehearsal_state(messages, players=REHEARSAL_PLAYERS, cycler=STEM_CYCL
                     patch["writable"], patch["value"])
             elif patch["instance"] == cycler:
                 state["cycler"]["parameters"][patch["uri"]] = (patch["writable"], patch["value"])
+            elif patch["instance"] == announcer:
+                state["announcer"]["parameters"][patch["uri"]] = (patch["writable"], patch["value"])
             continue
         if msg.startswith("param_set "):
             parts = msg.split(" ", 3)
@@ -5318,6 +5398,8 @@ def _parse_rehearsal_state(messages, players=REHEARSAL_PLAYERS, cycler=STEM_CYCL
                     state["players"][player_by_instance[parts[1]]]["ports"][parts[2]] = val
                 elif parts[1] == cycler:
                     state["cycler"]["ports"][parts[2]] = val
+                elif parts[1] == announcer:
+                    state["announcer"]["ports"][parts[2]] = val
     return state
 
 
@@ -5599,7 +5681,7 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
             problems.append("snapshots.json has %d entries named %r (expected 1)" % (len(matches), title))
             continue
         data = matches[0].get("data") or {}
-        for needed in ("nam", "drums", "bass", "vocals", "click", "cycler"):
+        for needed in ("nam", "drums", "bass", "vocals", "click", "cycler", "announcer"):
             if needed not in data:
                 problems.append("snapshot %r lacks plugin data %s" % (title, needed))
         if "nam" in data:
@@ -5651,6 +5733,16 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
             if got is None or abs(float(got) - STEM_CYCLER_FLIP_NEUTRAL) > 0.0005:
                 problems.append("snapshot %r cycler %s is %r, expected %s" % (
                     title, flip, got, STEM_CYCLER_FLIP_NEUTRAL))
+        adata = data.get("announcer")
+        if isinstance(adata, dict):
+            aports = adata.get("ports") or {}
+            got_volume = aports.get("volume")
+            if got_volume is None or abs(float(got_volume) - ANNOUNCER_VOLUME) > 0.0005:
+                problems.append("snapshot %r announcer volume is %r, expected %s" % (
+                    title, got_volume, ANNOUNCER_VOLUME))
+            if adata.get("bypassed") is not False:
+                problems.append("snapshot %r announcer bypassed is %r, expected False" % (
+                    title, adata.get("bypassed")))
 
     expected_cv = {}
     for source_sym, label, instance, port, minimum, maximum, _value in _rehearsal_cv_maps(cv_mode):
@@ -5682,6 +5774,8 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
     for name, _instance in REHEARSAL_PLAYERS:
         arcs.append((name + "/lv2_audio_out_1", "playback_1"))
         arcs.append((name + "/lv2_audio_out_2", "playback_2"))
+    arcs.append(("announcer/out_l", "playback_1"))
+    arcs.append(("announcer/out_r", "playback_2"))
     for src, dst in arcs:
         if ("ingen:tail <%s> ; ingen:head <%s> ." % (src, dst)) not in compact:
             problems.append("missing connection %s -> %s" % (src, dst))
@@ -5689,6 +5783,8 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
         problems.append("missing NAM 2.0 plugin prototype")
     if "<" + STEM_CYCLER_URI + ">" not in ttl:
         problems.append("missing Stem Cycler plugin prototype")
+    if "<" + ANNOUNCER_URI + ">" not in ttl:
+        problems.append("missing Stem Announcer plugin prototype")
     if "<" + AUDIOFILE_URI + ">" in ttl:
         problems.append("Rehearsal Backing uses stock Audio File")
     blocks = {}
@@ -5708,6 +5804,9 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
     cycler_block = blocks.get("cycler")
     if cycler_block is None or ("<" + STEM_CYCLER_URI + ">") not in cycler_block:
         problems.append("TTL cycler block does not use Stem Cycler")
+    announcer_block = blocks.get("announcer")
+    if announcer_block is None or ("<" + ANNOUNCER_URI + ">") not in announcer_block:
+        problems.append("TTL announcer block does not use Stem Announcer")
     for flip in STEM_CYCLER_FLIPS:
         flip_block = blocks.get("cycler/" + flip)
         if flip_block is None:
@@ -5766,6 +5865,8 @@ def _settle_snapshot_zero_after_load(base, owner, cv_mode):
         _settle_rehearsal_player_settings(
             base, sender, observer, owner, cv_mode, expected_seconds=expected_seconds)
         _park_cycler_flips(sender, observer)
+        _modui_param_set(sender, observer, ANNOUNCER_INSTANCE + "/:bypass", 0)
+        _modui_param_set(sender, observer, ANNOUNCER_INSTANCE + "/volume", ANNOUNCER_VOLUME)
         tag = owner.get("tag")
         if tag is not None:
             _reset_cycler_state(sender, observer, tag)
@@ -5873,12 +5974,17 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
     created_new = False
     bundle = board.get("bundle") if board else None
     cycler = None
+    announcer = None
     uploads = {}
     try:
         cycler = _ensure_stem_cycler_installed(base, opener, repo_dir, getattr(args, "cycler_bundle", None))
         print("Stem Cycler: %s version %s (%s)" % (
             "installed now" if cycler.get("installed") else "already current",
             cycler.get("version"), cycler.get("binary")))
+        announcer = _ensure_announcer_installed(base, opener, repo_dir, getattr(args, "announcer_bundle", None))
+        print("Stem Announcer: %s version %s (%s)" % (
+            "installed now" if announcer.get("installed") else "already current",
+            announcer.get("version"), announcer.get("binary")))
         nam_target = USER_FILES + "/" + NAM_FOLDER + "/" + os.path.basename(nam_path)
         uploads["nam"] = _upload_user_file(file_base, NAM_FOLDER, nam_path, opener)[0]
         set_targets = []
@@ -5892,12 +5998,15 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
             set_targets.append((entry, targets))
         print("Uploads: NAM %s; audio %s" % (uploads.get("nam"), ", ".join(
             "%s=%s" % (entry["key"], uploads.get(entry["files"]["drums"]["file"])) for entry, _ in set_targets)))
+        announcer_present = False
         if existing_board:
             if board.get("broken"):
                 raise PipelineError("saved Rehearsal Backing board is marked broken")
             bundle = board.get("bundle") or bundle
             _load_board(base, bundle, opener)
             time.sleep(1.0)
+            live_board = _read_rehearsal_live(base, settle=0.8)
+            announcer_present = bool((live_board.get("announcer") or {}).get("uri"))
         else:
             _request(opener, "GET", base + "/reset", timeout=30)
             time.sleep(0.5)
@@ -5905,6 +6014,7 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
             for index, (name, instance) in enumerate(REHEARSAL_PLAYERS):
                 _add_effect(base, opener, instance, AUDIOFILE_PLUS_URI, 340 + 190 * index, 620)
             _add_effect(base, opener, STEM_CYCLER_INSTANCE, STEM_CYCLER_URI, 600, 120)
+            _add_effect(base, opener, ANNOUNCER_INSTANCE, ANNOUNCER_URI, 950, 380)
             time.sleep(0.5)
             _connect_effect(base, opener, "/graph/capture_1", "/graph/nam/input")
             _connect_effect(base, opener, "/graph/nam/output", "/graph/playback_1")
@@ -5912,6 +6022,14 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
             for _name, instance in REHEARSAL_PLAYERS:
                 _connect_effect(base, opener, instance + "/lv2_audio_out_1", "/graph/playback_1")
                 _connect_effect(base, opener, instance + "/lv2_audio_out_2", "/graph/playback_2")
+            _connect_effect(base, opener, ANNOUNCER_INSTANCE + "/out_l", "/graph/playback_1")
+            _connect_effect(base, opener, ANNOUNCER_INSTANCE + "/out_r", "/graph/playback_2")
+            announcer_present = True
+            time.sleep(0.4)
+        if not announcer_present:
+            _add_effect(base, opener, ANNOUNCER_INSTANCE, ANNOUNCER_URI, 950, 380)
+            _connect_effect(base, opener, ANNOUNCER_INSTANCE + "/out_l", "/graph/playback_1")
+            _connect_effect(base, opener, ANNOUNCER_INSTANCE + "/out_r", "/graph/playback_2")
             time.sleep(0.4)
         cv_mode = _setup_rehearsal_cv(base, opener)
         if cv_mode == "bypass":
@@ -5925,6 +6043,8 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
         time.sleep(0.5)
         try:
             _park_cycler_flips(sender, observer)
+            _modui_param_set(sender, observer, ANNOUNCER_INSTANCE + "/:bypass", 0)
+            _modui_param_set(sender, observer, ANNOUNCER_INSTANCE + "/volume", ANNOUNCER_VOLUME)
             midi_learn = _modui_learn_footswitch_d(
                 base, observer, opener, instance=STEM_CYCLER_INSTANCE, port="next",
                 label="Next", value=0.5, controller=61, channel=14)
@@ -5998,6 +6118,8 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
                 time.sleep(0.25)
                 _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/next", 0.5)
                 _park_cycler_flips(sender, observer)
+                _modui_param_set(sender, observer, ANNOUNCER_INSTANCE + "/:bypass", 0)
+                _modui_param_set(sender, observer, ANNOUNCER_INSTANCE + "/volume", ANNOUNCER_VOLUME)
                 time.sleep(0.35)
                 if snap_id is None:
                     saveas = _json_request(
@@ -6105,6 +6227,7 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
             "bundle": bundle,
             "created_board": created_new,
             "cycler": cycler,
+            "announcer": announcer,
             "uploads": uploads,
             "nam_target": nam_target,
             "snapshots": snapshot_results,
@@ -6500,6 +6623,7 @@ def main(argv=None):
     q.add_argument("--sections", help="Path to sections.json (default: song folder's sections.json)")
     q.add_argument("--nam", help="Amp capture .nam file (default: from pistomp.txt or practice.json)")
     q.add_argument("--cycler-bundle", help="Stem Cycler aarch64 bundle archive when not already installed")
+    q.add_argument("--announcer-bundle", help="Stem Announcer aarch64 bundle archive when not already installed")
     q.add_argument("--ffmpeg", help="ffmpeg executable for FLAC assembly")
     q.add_argument("--ffprobe", help="ffprobe executable for audio probes")
     q.add_argument("--rollback", action="store_true", help="Restore the previous current board recorded by the last deploy")
