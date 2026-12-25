@@ -2,8 +2,8 @@
 """Live Pi-Stomp checks for the Rehearsal Backing board.
 
 Run after `guitar_pipeline.py rehearsal` has deployed the board. The script
-reads the saved board, snapshots and practice.json record, injects footswitch D
-MIDI CC 63 channel 14 values through the Pi-Stomp MIDI loopback, and samples
+reads the saved board, snapshots and practice.json record, injects footswitch B
+MIDI CC 61 channel 14 values through the Pi-Stomp MIDI loopback, and samples
 the live MOD-UI websocket ports. It restores the Pi-Stomp's MIDI device list and
 current board when it finishes.
 """
@@ -91,10 +91,24 @@ def _snapshot_id(base, opener, title):
     return matches[0][0]
 
 
-def _load_snapshot(base, opener, title):
+def _load_snapshot(base, opener, title, settle=1.0):
     idx = _snapshot_id(base, opener, title)
     gp._json_request(opener, "GET", base + "/snapshot/load?id=%d" % idx, timeout=30)
-    time.sleep(1.0)
+    time.sleep(settle)
+
+
+def _expected_snapshot_order(entries):
+    whole = [e for e in entries if e.get("kind") == "whole"]
+    sections = sorted(
+        [e for e in entries if e.get("kind") == "section"],
+        key=lambda e: (float(e["section"]["start"]), float(e["section"]["end"]),
+                       e["snapshot_name"]))
+    return [e["snapshot_name"] for e in whole + sections]
+
+
+def _ordered_entries(entries):
+    by_name = {e["snapshot_name"]: e for e in entries}
+    return [by_name[name] for name in _expected_snapshot_order(entries)]
 
 
 def _wait_condition(base, predicate, timeout=4.0, settle=0.35):
@@ -152,7 +166,23 @@ def _assert_player_state(live, bits, label, cv_mode="enabled"):
 
 
 def _press(cc_value, host):
-    gp._touchosc_midi_cc(host, cc_value, controller=63, channel=14)
+    gp._touchosc_midi_cc(host, cc_value, controller=61, channel=14)
+
+
+def _set_cycler_param(base, sym, value):
+    hostname, port = gp._ui_host_port(base)
+    sender = gp._WebSocket(hostname, port)
+    time.sleep(0.3)
+    observer = gp._WebSocket(hostname, port)
+    time.sleep(0.4)
+    try:
+        gp._modui_param_set(sender, observer, gp.STEM_CYCLER_INSTANCE + "/" + sym, value)
+        time.sleep(0.35)
+    finally:
+        try:
+            observer.close()
+        finally:
+            sender.close()
 
 
 def _ensure_board(base, opener, deploy, load=True):
@@ -180,6 +210,50 @@ def _entry_for(state, key):
     return sets[key]
 
 
+def _wait_rehearsal_ready(base, timeout=30.0):
+    # Right after a reboot mod-ui can still be filling its websocket state, so
+    # wait for the cycler tag and player ports before judging the mix.
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = gp._read_rehearsal_live(base, settle=0.3)
+        if last.get("cycler", {}).get("ports", {}).get("tag") is not None:
+            view = _player_view(last)
+            if all(view[n]["enabled"] is not None and view[n]["seek"] is not None
+                   and view[n]["volume"] is not None for n in view):
+                return last
+        time.sleep(0.4)
+    return last
+
+
+def _go_to_whole_zero(base, opener, title, song_tag, cv_mode="enabled"):
+    """Load a snapshot and, when the one-tag-per-song mix is preserved, reset
+    the live mix to 000 with a tag round-trip so each mode starts predictably."""
+    _load_snapshot(base, opener, title)
+    live = _wait_rehearsal_ready(base)
+    bits, _view = _state_from_live(live, cv_mode)
+    if bits != 0:
+        other = int(song_tag) % 127 + 1
+        current_tag = live["cycler"]["ports"].get("tag")
+        if current_tag is not None and int(round(float(current_tag))) == other:
+            other = other % 127 + 1
+        _set_cycler_param(base, "tag", float(other))
+        live = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 0, timeout=3.0)
+        if _state_from_live(live, cv_mode)[0] != 0:
+            raise AssertionError("tag change did not reset state to 000: %r" % (
+                _state_from_live(live, cv_mode)[0],))
+        _load_snapshot(base, opener, title)
+        live = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 0, timeout=3.0)
+    bits, _view = _state_from_live(live, cv_mode)
+    if bits != 0:
+        raise AssertionError("could not reset whole song to state 000: got %s" % PLAYING_STATES.get(bits, bits))
+    live_tag = live["cycler"]["ports"].get("tag")
+    if live_tag is None or int(round(float(live_tag))) != int(song_tag):
+        raise AssertionError("live cycler tag after whole snapshot load is %r, expected %r" % (
+            live_tag, song_tag))
+    return live
+
+
 def _snapshot_title_for_section(state, section_name):
     for entry in ((state.get("rehearsal") or {}).get("sets") or {}).values():
         if entry.get("kind") == "section" and (entry.get("section") or {}).get("name") == section_name:
@@ -199,15 +273,43 @@ def check_board(base, opener, state, expect_after_rollback=False):
     bundle = board["bundle"]
     if os.path.basename(deploy.get("bundle", "")) != os.path.basename(bundle):
         raise AssertionError("board bundle %r differs from practice.json %r" % (bundle, deploy.get("bundle")))
-    entries = list((rehearsal.get("sets") or {}).values())
+    entries = _ordered_entries(list((rehearsal.get("sets") or {}).values()))
     if "whole" not in set(e.get("key") for e in entries):
         raise AssertionError("practice.json lacks the whole-song rehearsal set")
-    nam_target = deploy.get("nam_target")
-    if not nam_target:
-        raise AssertionError("practice.json deploy lacks nam_target")
-    levels = rehearsal.get("nam_levels") or deploy.get("nam_levels") or {"input_level": 0.0, "output_level": 0.0}
-    cv_mode = deploy.get("cv_mode") or "enabled"
-    verified = gp._verify_rehearsal_bundle(base, bundle, entries, nam_target, levels, opener, cv_mode=cv_mode)
+    expected_names = _expected_snapshot_order(entries)
+    if len(expected_names) != len(entries):
+        raise AssertionError("practice.json has duplicate or unknown rehearsal snapshot names: %r" % (
+            [e.get("snapshot_name") for e in entries],))
+    for entry in entries:
+        if not entry.get("song"):
+            continue
+        section_name = (entry.get("section") or {}).get("name") if entry.get("kind") == "section" else None
+        want = gp._rehearsal_snapshot_name(entry["song"], section_name)
+        if entry["snapshot_name"] != want:
+            raise AssertionError("practice.json snapshot name %r is not section-first %r" % (
+                entry["snapshot_name"], want))
+    tags = {e.get("tag") for e in entries}
+    if len(tags) != 1 or None in tags:
+        raise AssertionError("practice.json snapshots do not share one per-song tag: %r" % (tags,))
+    expected_set = set(expected_names)
+    live_by_id = {}
+    if not expect_after_rollback:
+        # /snapshot/list describes the current board; after rollback the previous
+        # board is current, so the practice.json names checked above stand for it.
+        snapshots_live = gp._json_request(opener, "GET", base + "/snapshot/list", timeout=20)
+        live_by_id = {int(idx): name for idx, name in snapshots_live.items()}
+        live_names = [live_by_id[idx] for idx in sorted(live_by_id)]
+        if "Default" in live_names:
+            raise AssertionError("live snapshot list still has Default: %r" % (live_by_id,))
+        for entry in entries:
+            if entry.get("song"):
+                for idx, name in live_by_id.items():
+                    if gp._rehearsal_song_snapshot(name, entry["song"]) and name not in expected_names:
+                        raise AssertionError("live snapshot list still has old-format snapshot %r" % name)
+        present_live = [name for name in live_names if name in expected_set]
+        if present_live != expected_names:
+            raise AssertionError("live snapshot list is %r, expected current song snapshots %r" % (
+                live_names, expected_names))
     backup = deploy.get("backup") or {}
     manifest_path = backup.get("manifest")
     if not manifest_path or not os.path.isfile(manifest_path):
@@ -216,9 +318,30 @@ def check_board(base, opener, state, expect_after_rollback=False):
         manifest = json.load(fh)
     if manifest.get("restore_archive", {}).get("sha256") != backup.get("archive_sha256"):
         raise AssertionError("backup archive sha256 does not match its manifest")
+    verified = None
+    if not expect_after_rollback:
+        # pack_bundle does not complete while another board is current; rollback
+        # leaves the previous board current, so only the board mode verifies it.
+        nam_target = deploy.get("nam_target")
+        if not nam_target:
+            raise AssertionError("practice.json deploy lacks nam_target")
+        levels = rehearsal.get("nam_levels") or deploy.get("nam_levels") or {"input_level": 0.0, "output_level": 0.0}
+        cv_mode = deploy.get("cv_mode") or "enabled"
+        verified = gp._verify_rehearsal_bundle(base, bundle, entries, nam_target, levels, opener, cv_mode=cv_mode)
+        if verified.get("current_snapshot") != 0:
+            raise AssertionError("saved board current snapshot is %r, expected 0" % (
+                verified.get("current_snapshot"),))
+        packed_names = verified.get("snapshot_names") or []
+        present_packed = [name for name in packed_names if name in expected_set]
+        if present_packed != expected_names:
+            raise AssertionError("packed snapshot names %r != ordered expected %r" % (
+                packed_names, expected_names))
     out = {
         "board": {"title": board["title"], "bundle": bundle, "broken": board.get("broken")},
         "verification": verified,
+        "snapshot_list": {str(idx): live_by_id[idx] for idx in sorted(live_by_id)} if live_by_id else {},
+        "expected_snapshot_order": expected_names,
+        "shared_tag": list(tags)[0],
         "backup": {"dir": backup.get("dir"), "archive_sha256": backup.get("archive_sha256"),
                    "boards": backup.get("boards")},
         "snapshots_in_practice": {e["key"]: {"name": e["snapshot_name"], "tag": e.get("tag"),
@@ -245,12 +368,8 @@ def eight_states(base, opener, state, host, cv_mode="enabled"):
     whole = _entry_for(state, "whole")
     original_devs, devices, changed = gp._enable_touchosc_midi(base, opener)
     try:
-        _load_snapshot(base, opener, whole["snapshot_name"])
-        live = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 0, timeout=3.0)
+        live = _go_to_whole_zero(base, opener, whole["snapshot_name"], whole["tag"], cv_mode)
         bits, view = _state_from_live(live, cv_mode)
-        if bits != 0:
-            raise AssertionError("snapshot load did not land in 000: got %s (%r)" % (
-                PLAYING_STATES.get(bits, bits), {n: view[n]["volume"] for n in view}))
         _assert_player_state(live, 0, "initial", cv_mode)
         readings = [{
             "press": 0, "cc": None, "state": "000", "bits": 0,
@@ -301,11 +420,45 @@ def eight_states(base, opener, state, host, cv_mode="enabled"):
         gp._restore_touchosc_midi(base, opener, original_devs, devices, changed)
 
 
+_SAMPLE_WS = None
+
+
 def _sample_players(base, settle=0.35):
-    live = gp._read_rehearsal_live(base, settle=settle)
+    # Fresh websocket reads can return per-plugin cached outputs that are
+    # several update steps apart; one persistent stream avoids those stale
+    # initial values.
+    global _SAMPLE_WS
+    if _SAMPLE_WS is None:
+        host, port = gp._ui_host_port(base)
+        _SAMPLE_WS = gp._WebSocket(host, port)
+        time.sleep(max(0.5, settle))
+    else:
+        time.sleep(settle)
+    msgs = list(_SAMPLE_WS.messages)
+    live = gp._parse_rehearsal_state(msgs)
     view = _player_view(live)
     lengths = {n: view[n]["length"] for n in view}
     positions = {n: view[n]["position"] for n in view}
+    # Take positions from the last complete monitor batch: a sample cut in the
+    # middle of a batch would compare one player's new position with another's
+    # older cached value.
+    inst_to_name = dict((inst, role) for role, inst in gp.REHEARSAL_PLAYERS)
+    batch = {}
+    last_batch = None
+    for msg in msgs[-512:]:
+        parsed = gp._parse_output_message(msg)
+        if not parsed or parsed[1] != "position":
+            continue
+        name = inst_to_name.get(parsed[0])
+        if name is None:
+            continue
+        if name in batch:
+            batch = {}
+        batch[name] = parsed[2]
+        if len(batch) == len(inst_to_name):
+            last_batch = dict(batch)
+    if last_batch and len(last_batch) == len(positions):
+        positions = {n: last_batch[n] for n in positions}
     loops = {n: (view[n]["loop_start"], view[n]["loop_end"]) for n in view}
     vols = {n: view[n]["volume"] for n in view}
     enabled = {n: view[n]["enabled"] for n in view}
@@ -334,8 +487,7 @@ def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
     loop_end = float(whole["loop_end_percent"])
     original_devs, devices, changed = gp._enable_touchosc_midi(base, opener)
     try:
-        _load_snapshot(base, opener, whole["snapshot_name"])
-        time.sleep(1.0)
+        _go_to_whole_zero(base, opener, whole["snapshot_name"], whole["tag"], cv_mode)
         # First press moves 000 -> 111, all stems and click play.
         _press(127, host)
         live = _wait_condition(
@@ -485,50 +637,92 @@ def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
 
 def section_pick(base, opener, state, host, section_name, timeout=22.0, cv_mode="enabled"):
     title, entry = _snapshot_title_for_section(state, section_name)
+    whole = _entry_for(state, "whole")
     section = entry["section"]
     total_frames = int(entry["total_frames"])
     loop_start = float(entry["loop_start_percent"])
     loop_end = float(entry["loop_end_percent"])
     targets = entry.get("targets") or {}
+    song_tag = entry.get("tag")
+    if song_tag is None or whole.get("tag") != song_tag:
+        raise AssertionError("section tag %r is not the song tag %r" % (song_tag, whole.get("tag")))
     original_devs, devices, changed = gp._enable_touchosc_midi(base, opener)
     try:
-        _load_snapshot(base, opener, title)
-        live0 = gp._read_rehearsal_live(base, settle=0.5)
-        bits0, view0 = _state_from_live(live0, cv_mode)
-        if bits0 != 0:
-            raise AssertionError("section snapshot load did not reset to 000: got %s" % PLAYING_STATES.get(bits0, bits0))
-        _assert_player_state(live0, 0, "section initial", cv_mode)
-        if live0["cycler"]["ports"].get("tag") != entry.get("tag"):
-            raise AssertionError("section snapshot tag %r != recorded %r" % (
-                live0["cycler"]["ports"].get("tag"), entry.get("tag")))
+        _go_to_whole_zero(base, opener, whole["snapshot_name"], song_tag, cv_mode)
+        # Pick a playing mix with vocals off (110) before changing sections.
+        _press(127, host)
+        live_a = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 7, timeout=4.0)
+        if _state_from_live(live_a, cv_mode)[0] != 7:
+            raise AssertionError("first press from 000 did not reach 111")
+        _press(0, host)
+        live_b = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 6, timeout=4.0)
+        _assert_player_state(live_b, 6, "mix before section", cv_mode)
+        before_tag = live_b["cycler"]["ports"].get("tag")
+        if before_tag is None or abs(float(before_tag) - float(song_tag)) > 0.001:
+            raise AssertionError("whole-song mix tag %r != song tag %r" % (before_tag, song_tag))
+
+        # A changed tag resets the cycler to 000.
+        other_tag = int(song_tag) % 127 + 1
+        _set_cycler_param(base, "tag", float(other_tag))
+        live_reset = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 0, timeout=3.0)
+        if _state_from_live(live_reset, cv_mode)[0] != 0:
+            raise AssertionError("tag change did not reset live state to 000: got %s" % (
+                PLAYING_STATES.get(_state_from_live(live_reset, cv_mode)[0]),))
+        _assert_player_state(live_reset, 0, "tag change reset", cv_mode)
+        _press(127, host)
+        live_after_tag = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 7, timeout=4.0)
+        if _state_from_live(live_after_tag, cv_mode)[0] != 7:
+            raise AssertionError("press after tag reset did not advance to 111")
+
+        # Restore the whole snapshot, pick 110 again, then load the section
+        # snapshot: the shared song tag keeps 110 and the section starts from
+        # its guard and count-in.
+        _go_to_whole_zero(base, opener, whole["snapshot_name"], song_tag, cv_mode)
+        _press(127, host)
+        _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 7, timeout=4.0)
+        _press(0, host)
+        _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 6, timeout=4.0)
+        _load_snapshot(base, opener, title, settle=0.4)
+        live_sec = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 6, timeout=4.0)
+        bits_sec, view_sec = _state_from_live(live_sec, cv_mode)
+        if bits_sec != 6:
+            raise AssertionError("loading section snapshot changed mix to %s, expected 110" % (
+                PLAYING_STATES.get(bits_sec, bits_sec),))
+        _assert_player_state(live_sec, 6, "section keep mix", cv_mode)
+        sec_tag = live_sec["cycler"]["ports"].get("tag")
+        if sec_tag is None or abs(float(sec_tag) - float(song_tag)) > 0.001:
+            raise AssertionError("section snapshot tag %r != song tag %r" % (sec_tag, song_tag))
         for name in ("drums", "bass", "vocals", "click"):
-            path = (view0[name]["parameters"].get(gp.AUDIOFILE_PATH_PARAM) or "")
+            path = (view_sec[name]["parameters"].get(gp.AUDIOFILE_PATH_PARAM) or "")
             if targets.get(name) and path != targets[name]:
                 raise AssertionError("%s path %r != section target %r" % (name, path, targets[name]))
-            if abs(float(view0[name]["loop_start"]) - loop_start) > 0.005:
-                raise AssertionError("%s loop_start %r != %r" % (name, view0[name]["loop_start"], loop_start))
-            if abs(float(view0[name]["loop_end"]) - loop_end) > 0.005:
-                raise AssertionError("%s loop_end %r != %r" % (name, view0[name]["loop_end"], loop_end))
-        _press(127, host)
-        live1 = _wait_condition(
-            base, lambda l: _state_from_live(l, cv_mode)[0] == 7
-            and _player_view(l)["drums"]["seek"] == 0.0, timeout=4.0)
-        _assert_player_state(live1, 7, "section press", cv_mode)
+            if abs(float(view_sec[name]["loop_start"]) - loop_start) > 0.005:
+                raise AssertionError("%s loop_start %r != %r" % (name, view_sec[name]["loop_start"], loop_start))
+            if abs(float(view_sec[name]["loop_end"]) - loop_end) > 0.005:
+                raise AssertionError("%s loop_end %r != %r" % (name, view_sec[name]["loop_end"], loop_end))
+
         start = time.monotonic()
         samples = []
         crossing = None
         wrap = None
         prev = None
         while time.monotonic() - start < timeout:
+            # Longer settle lets the persistent stream advance through fresh
+            # output batches before the sample is taken.
             s = _sample_players(base)
             s["elapsed"] = round(time.monotonic() - start, 3)
             s["spread"] = _frame_spread(s, total_frames)
             samples.append(s)
+            for name in ("drums", "bass", "vocals", "click"):
+                want_vol = 0.0 if name == "vocals" else 100.0
+                if s["volumes"].get(name) is None or abs(float(s["volumes"][name]) - want_vol) > 0.6:
+                    raise AssertionError("section keep-mix volume for %s is %r, expected %r" % (
+                        name, s["volumes"].get(name), want_vol))
             pos = s["positions"]
             if any(v is None for v in pos.values()):
-                time.sleep(0.15)
+                time.sleep(0.12)
                 continue
-            if crossing is None and all(v >= loop_start for v in pos.values()) and s["elapsed"] > 0.5:
+            if crossing is None and all(v >= loop_start for v in pos.values()):
                 crossing = {"elapsed": s["elapsed"], "positions": dict(pos)}
             if prev is not None and wrap is None:
                 drops = {}
@@ -544,10 +738,13 @@ def section_pick(base, opener, state, host, section_name, timeout=22.0, cv_mode=
                     wrap["post"] = {"positions": post["positions"], "spread": post["spread"]}
                     break
             prev = s
-            time.sleep(0.15)
+            time.sleep(0.12)
+        if not any(all(v is not None and v < loop_start for v in s["positions"].values())
+                   for s in samples if all(v is not None for v in s["positions"].values())):
+            raise AssertionError("section playback did not start in its guard/count-in before loop start %.6f%%: %r" % (
+                loop_start, [(s["elapsed"], s["positions"]) for s in samples[:4]]))
         if crossing is None:
-            raise AssertionError("playhead never reached the section music start %.6f%%; samples %r" % (
-                loop_start, [(s["elapsed"], s["positions"]) for s in samples[:5]]))
+            raise AssertionError("playhead never reached the section music start %.6f%%" % loop_start)
         if wrap is None:
             raise AssertionError("section loop did not wrap within %.1f s; last positions %r" % (
                 timeout, samples[-1]["positions"] if samples else None))
@@ -573,7 +770,8 @@ def section_pick(base, opener, state, host, section_name, timeout=22.0, cv_mode=
             raise AssertionError("section players drifted apart by %.1f frames (limit 2205)" % (max_spread or -1))
         return {
             "snapshot": title,
-            "tag": entry.get("tag"),
+            "whole_snapshot": whole["snapshot_name"],
+            "tag": song_tag,
             "cv_mode": cv_mode,
             "section": section,
             "targets": targets,
@@ -583,11 +781,17 @@ def section_pick(base, opener, state, host, section_name, timeout=22.0, cv_mode=
             "guard_seconds": round(entry["guard_frames"] / float(entry["sample_rate"]), 6),
             "leadin_seconds": round(entry["leadin_frames"] / float(entry["sample_rate"]), 6),
             "music_seconds": round(entry["music_frames"] / float(entry["sample_rate"]), 6),
-            "initial_state": "000",
-            "first_press_state": "111",
+            "mix_before_section": "110",
+            "kept_mix_after_section": "110",
+            "tag_change_reset": {
+                "other_tag": other_tag,
+                "state_after_change": "000",
+                "state_after_next_press": "111",
+            },
             "crossing_music_start": crossing,
             "samples": [
-                {"elapsed": s["elapsed"], "positions": s["positions"], "spread": s["spread"]}
+                {"elapsed": s["elapsed"], "positions": s["positions"], "volumes": s["volumes"],
+                 "spread": s["spread"]}
                 for s in samples
             ],
             "wrap": wrap,
@@ -675,6 +879,9 @@ def reboot_persist(base, opener, state, host, cv_mode="enabled", timeout=240.0):
         time.sleep(1.5)
     else:
         raise AssertionError("Pi-Stomp did not become ready after reboot: %s" % last_ready_error)
+    if not str(effects["stem-cycler"].get("version") or "").startswith("1.2"):
+        raise AssertionError("Stem Cycler version after reboot is %r, expected 1.2" % (
+            effects["stem-cycler"].get("version"),))
     board = next((b for b in boards if b.get("title") == gp.REHEARSAL_BOARD_TITLE), None)
     if not board or board.get("broken"):
         raise AssertionError("Rehearsal Backing board missing or broken after reboot: %r" % (board,))
@@ -700,8 +907,7 @@ def reboot_persist(base, opener, state, host, cv_mode="enabled", timeout=240.0):
         # first presses can still be lost, so retry with a reload and snapshot.
         gp._load_board(base, bundle, opener)
         time.sleep(1.0)
-        _load_snapshot(base, opener, whole["snapshot_name"])
-        live0 = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 0, timeout=4.0)
+        live0 = _go_to_whole_zero(base, opener, whole["snapshot_name"], whole["tag"], cv_mode)
         _assert_player_state(live0, 0, "reboot initial", cv_mode)
         tag_after = live0["cycler"]["ports"].get("tag")
         if tag_after != whole.get("tag"):
@@ -722,7 +928,7 @@ def reboot_persist(base, opener, state, host, cv_mode="enabled", timeout=240.0):
                 break
             gp._load_board(base, bundle, opener)
             time.sleep(1.0)
-            _load_snapshot(base, opener, whole["snapshot_name"])
+            _go_to_whole_zero(base, opener, whole["snapshot_name"], whole["tag"], cv_mode)
             time.sleep(2.0)
         _assert_player_state(live1, 7, "reboot press", cv_mode)
         view1 = _player_view(live1)
@@ -769,7 +975,7 @@ def cpu_load_stream(base, opener, state, host, seconds=12.0, cv_mode="enabled"):
         if bundle:
             gp._load_board(base, bundle, opener)
             time.sleep(1.0)
-        _load_snapshot(base, opener, whole["snapshot_name"])
+        _go_to_whole_zero(base, opener, whole["snapshot_name"], whole["tag"], cv_mode)
         _press(127, host)
         live_start = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 7, timeout=4.0)
         _assert_player_state(live_start, 7, "cpu-load start", cv_mode)
@@ -902,7 +1108,9 @@ def main(argv=None):
     opener = gp._opener()
     deploy = (state.get("rehearsal") or {}).get("deploy") or {}
     cv_mode = deploy.get("cv_mode") or "enabled"
-    needs_load = any(m in modes for m in ("states", "sync", "section", "reboot", "cpu-load"))
+    needs_load = any(m in modes for m in ("board", "states", "sync", "section", "reboot", "cpu-load"))
+    if modes == ["board-rollback"]:
+        needs_load = False
     bundle, current_before = _ensure_board(base, opener, deploy, load=needs_load)
     switched = needs_load and current_before != bundle
     whole_title = _entry_for(state, "whole")["snapshot_name"] if needs_load else None
@@ -939,6 +1147,16 @@ def main(argv=None):
         try:
             if needs_load and whole_title:
                 _load_snapshot(base, opener, whole_title)
+                live = gp._read_rehearsal_live(base, settle=0.3)
+                bits, _view = _state_from_live(live, cv_mode)
+                if bits != 0:
+                    song_tag = _entry_for(state, "whole").get("tag")
+                    other = int(song_tag) % 127 + 1
+                    live_tag = live["cycler"]["ports"].get("tag")
+                    if live_tag is not None and int(round(float(live_tag))) == other:
+                        other = other % 127 + 1
+                    _set_cycler_param(base, "tag", float(other))
+                    _load_snapshot(base, opener, whole_title)
         except Exception as e:
             result["cleanup_warning"] = str(e)
         try:

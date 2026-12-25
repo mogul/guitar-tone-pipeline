@@ -371,6 +371,8 @@ REHEARSAL_BOARD_TITLE = "Rehearsal Backing"
 REHEARSAL_SNAPSHOT_PREFIX = "Rehearsal - "
 STEM_CYCLER_URI = "urn:mogul:stem-cycler"
 STEM_CYCLER_INSTANCE = "/graph/cycler"
+STEM_CYCLER_FLIPS = ("flip_bass", "flip_drums", "flip_vocals")
+STEM_CYCLER_FLIP_NEUTRAL = 0.5
 REHEARSAL_STEMS = ("drums", "bass", "vocals")
 REHEARSAL_PLAYERS = (
     ("drums", "/graph/drums"),
@@ -2538,6 +2540,29 @@ def _modui_param_set(sender, observer, port, value, timeout=8):
     raise PipelineError("MOD-UI did not confirm param_set %s %s" % (port, value))
 
 
+def _park_cycler_flips(sender, observer):
+    """Write the neutral 0.5 default into the Stem Cycler flip triggers.
+
+    A flip toggles its stem on any level away from neutral, and mod-host
+    resets a trigger port to its default after one block. A board or snapshot
+    that stored a flip at 0.0 would toggle on every load or snapshot switch,
+    so the saved state keeps 0.5 and deploy rewrites it before saving.
+    """
+    for symbol in STEM_CYCLER_FLIPS:
+        _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/" + symbol, STEM_CYCLER_FLIP_NEUTRAL)
+
+
+def _reset_cycler_state(sender, observer, tag):
+    """Bounce Tag off its stored value and back so the mix resets to 000."""
+    if tag is None:
+        return
+    tag_value = float(tag)
+    other = 0.0 if tag_value != 0.0 else 1.0
+    _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/tag", other)
+    time.sleep(0.15)
+    _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/tag", tag_value)
+
+
 def _touchosc_midi_cc(host, value, controller=63, channel=14):
     # TouchOSC bridge /midi payload order is port id, data2 (CC value), data1
     # (controller) and the status byte; this is the same packet the Pi-Stomp
@@ -2589,7 +2614,8 @@ def _restore_touchosc_midi(base, opener, original, devices, changed):
 
 
 def _modui_learn_footswitch_d(base, observer, opener, instance=AUDIOFILE_INSTANCE,
-                              port="enabled", label="Enabled", value=1.0):
+                              port="enabled", label="Enabled", value=1.0,
+                              controller=63, channel=14):
     # Loading a saved bundle drops addressings on specially designated ports such
     # as Audio File Enabled, so deploy repeats the same MIDI-learn used to create
     # the board before saving it again.
@@ -2623,9 +2649,10 @@ def _modui_learn_footswitch_d(base, observer, opener, instance=AUDIOFILE_INSTANC
         time.sleep(0.3)
         mapped = None
         deadline = time.time() + 8
-        prefix = "midi_map %s %s 13 63 " % (instance, port)
+        stored_channel = int(channel) - 1
+        prefix = "midi_map %s %s %d %d " % (instance, port, stored_channel, int(controller))
         while time.time() < deadline:
-            _touchosc_midi_cc(host, 127, controller=63, channel=14)
+            _touchosc_midi_cc(host, 127, controller=int(controller), channel=int(channel))
             time.sleep(0.4)
             for msg in observer.messages[start:]:
                 if msg.startswith(prefix):
@@ -2634,7 +2661,8 @@ def _modui_learn_footswitch_d(base, observer, opener, instance=AUDIOFILE_INSTANC
             if mapped:
                 break
         if not mapped:
-            raise PipelineError("MIDI learn did not receive footswitch D CC 63 on channel 14")
+            raise PipelineError("MIDI learn did not receive footswitch CC %d on channel %d" % (
+                int(controller), int(channel)))
         return mapped
     finally:
         if changed:
@@ -2813,7 +2841,10 @@ def _resolve_backing(args, song_dir, state):
     return path, key
 
 
-def _read_default_nam_levels(base, bundle, opener):
+def _read_base_nam_levels(base, bundle, opener):
+    # NAM input/output levels a practice snapshot keeps: a Default snapshot's
+    # levels while one is still present, else the first saved snapshot's (the
+    # song snapshot on a board whose empty Default has been removed).
     url = base + "/pedalboard/pack_bundle/?bundlepath=" + urllib.parse.quote(bundle, safe="/")
     last_error = None
     for attempt in range(5):
@@ -2835,6 +2866,75 @@ def _read_default_nam_levels(base, bundle, opener):
         "input_level": float(ports.get("input_level", 0.0)),
         "output_level": float(ports.get("output_level", 0.0)),
     }
+
+
+def _read_bundle_snapshots(base, bundle, opener):
+    url = base + "/pedalboard/pack_bundle/?bundlepath=" + urllib.parse.quote(bundle, safe="/")
+    last_error = None
+    for attempt in range(5):
+        status, _, data = _request(opener, "GET", url, timeout=120)
+        if status == 200:
+            break
+        last_error = "pack_bundle failed: HTTP %s" % status
+        time.sleep(1.0 + attempt * 0.5)
+    else:
+        raise PipelineError(last_error or "pack_bundle failed")
+    tf = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    name = next((n for n in tf.getnames() if n.endswith("/snapshots.json") or n == "snapshots.json"), None)
+    if not name:
+        return []
+    return json.loads(tf.extractfile(name).read().decode("utf-8")).get("snapshots") or []
+
+
+def _read_snapshot_nam_levels(base, bundle, opener, snapshot_index=0):
+    snaps = _read_bundle_snapshots(base, bundle, opener)
+    if not snaps:
+        return {"input_level": 0.0, "output_level": 0.0}
+    idx = max(0, min(int(snapshot_index), len(snaps) - 1))
+    ports = ((snaps[idx].get("data") or {}).get("nam") or {}).get("ports") or {}
+    return {
+        "input_level": float(ports.get("input_level", 0.0)),
+        "output_level": float(ports.get("output_level", 0.0)),
+    }
+
+
+def _remove_default_snapshot(base, song_title, opener):
+    """Remove the empty Default snapshot from the practice board.
+
+    Loading Default after the board loads sends the empty NAM model and
+    Audio File paths, so the board opens silent and unprocessed. The board is
+    left selecting the song snapshot at its shifted index because MOD-UI keeps
+    current_pedalboard_snapshot_id unchanged when an earlier snapshot is removed.
+    """
+    snapshots = _json_request(opener, "GET", base + "/snapshot/list", timeout=20)
+    by_index = {int(k): v for k, v in snapshots.items() if str(k).isdigit()}
+    default_idx = next((i for i in sorted(by_index) if by_index[i] == "Default"), None)
+    if default_idx is not None and len(by_index) <= 1:
+        raise PipelineError("board has only the Default snapshot; cannot remove it")
+    song_matches = [i for i in sorted(by_index) if by_index[i] == song_title]
+    if len(song_matches) != 1:
+        raise PipelineError("board has %d snapshots named %r before removing Default: %r" % (
+            len(song_matches), song_title, [by_index[i] for i in sorted(by_index)]))
+    song_index = song_matches[0]
+    if default_idx is None:
+        return {"removed": False, "song_index": song_index,
+                "snapshot_names": [by_index[i] for i in sorted(by_index)]}
+    _json_request(opener, "GET", base + "/snapshot/load?id=%d" % song_index, timeout=30)
+    time.sleep(0.6)
+    ok = _json_request(opener, "GET", base + "/snapshot/remove?id=%d" % default_idx, timeout=30)
+    if not ok:
+        raise PipelineError("snapshot/remove for Default (id %d) returned %r" % (default_idx, ok))
+    time.sleep(0.4)
+    new_index = song_index - (1 if default_idx < song_index else 0)
+    _json_request(opener, "GET", base + "/snapshot/load?id=%d" % new_index, timeout=30)
+    time.sleep(0.5)
+    after = _json_request(opener, "GET", base + "/snapshot/list", timeout=20)
+    after_names = [after[str(i)] for i in sorted(int(k) for k in after)]
+    after_song = [int(k) for k, v in after.items() if v == song_title]
+    if len(after_song) != 1 or "Default" in after_names:
+        raise PipelineError("snapshot/remove left unexpected snapshots: %r" % (after_names,))
+    return {"removed": True, "removed_index": default_idx, "song_index": after_song[0],
+            "snapshot_names": after_names}
 
 
 def _materialize_snapshot(base, bundle, song_title, nam_target, audio_target, base_levels, opener):
@@ -2908,7 +3008,7 @@ def _materialize_snapshot(base, bundle, song_title, nam_target, audio_target, ba
         sender.close()
 
 
-def _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener):
+def _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener, base_levels=None):
     url = base + "/pedalboard/pack_bundle/?bundlepath=" + urllib.parse.quote(bundle, safe="/")
     last_error = None
     for attempt in range(5):
@@ -2976,11 +3076,14 @@ def _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener):
     got_enabled = audio_ports.get("enabled")
     if got_enabled is None or float(got_enabled) not in (0.0, 1.0):
         problems.append("Audio File enabled is %r, expected 0 or 1" % (got_enabled,))
-    base_snapshot = next((s for s in snaps if s.get("name") == "Default"), None)
-    base_ports = ((base_snapshot or {}).get("data") or {}).get("nam", {}).get("ports", {}) if base_snapshot else {}
+    if any(s.get("name") == "Default" for s in snaps):
+        problems.append("snapshots.json still has a Default snapshot")
+    current_snapshot = snapshots_doc.get("current")
+    if current_snapshot != snap_idx:
+        problems.append("snapshots.json current snapshot is %r, expected %d" % (current_snapshot, snap_idx))
     for sym in ("input_level", "output_level"):
         got = nam_ports.get(sym)
-        want = base_ports.get(sym, 0.0)
+        want = (base_levels or {}).get(sym, 0.0)
         if got is None or abs(float(got) - float(want)) > 0.0005:
             problems.append("NAM %s is %r, expected base %r" % (sym, got, want))
     audiofile_bypassed = plugin_data["audiofile"].get("bypassed")
@@ -3018,6 +3121,7 @@ def _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener):
         raise PipelineError("saved TTL verification failed: " + "; ".join(problems))
     return {
         "snapshot_index": snap_idx,
+        "current_snapshot": current_snapshot,
         "snapshot_count": len(snaps),
         "snapshot_names": [s.get("name") for s in snaps],
         "nam_path": nam_target,
@@ -3063,14 +3167,38 @@ def _read_sections_doc(path):
     return sections
 
 
+def _rehearsal_sections_ordered(sections):
+    """Sort sections by start time and give repeated names an in-order suffix."""
+    ordered = sorted(enumerate(sections), key=lambda pair: (pair[1]["start"], pair[1]["end"], pair[0]))
+    counts = {}
+    used = set()
+    result = []
+    for _idx, entry in ordered:
+        original = entry["name"]
+        counts[original] = counts.get(original, 0) + 1
+        final = original if counts[original] == 1 else "%s (%d)" % (original, counts[original])
+        while final in used:
+            counts[original] += 1
+            final = "%s (%d)" % (original, counts[original])
+        used.add(final)
+        item = dict(entry)
+        item["original_name"] = original
+        item["name"] = final
+        result.append(item)
+    return result
+
+
 def _find_named_section(sections, wanted):
     wanted = (wanted or "").strip()
-    exact = [entry for entry in sections if entry["name"] == wanted]
+    exact = [entry for entry in sections
+             if entry["name"] == wanted or entry.get("original_name") == wanted]
     if len(exact) == 1:
         return exact[0]
     if len(exact) > 1:
-        raise PipelineError("section name %r is ambiguous in sections.json" % wanted)
-    folded = [entry for entry in sections if entry["name"].casefold() == wanted.casefold()]
+        raise PipelineError("section name %r is ambiguous in sections.json; use one of: %s" % (
+            wanted, ", ".join(entry["name"] for entry in exact)))
+    folded = [entry for entry in sections
+              if entry["name"].casefold() == wanted.casefold()]
     if len(folded) == 1:
         return folded[0]
     raise PipelineError("section %r not found in sections.json; available: %s" % (
@@ -3584,10 +3712,10 @@ def _rewrite_desktop_snapshots(doc, song_title, user_files, nam_target, audio_ta
     snaps = doc.get("snapshots")
     if not isinstance(snaps, list) or not snaps:
         raise PipelineError("bundle snapshots.json has no snapshots list")
-    default = next((s for s in snaps if s.get("name") == "Default"), None)
-    if default is None:
-        raise PipelineError("bundle snapshots.json has no Default snapshot")
-    base_nam_ports = ((default.get("data") or {}).get("nam") or {}).get("ports") or {}
+    # The empty Default snapshot is dropped so the board opens on a song
+    # snapshot; a board whose Default was already removed is accepted as is.
+    base_snap = next((s for s in snaps if s.get("name") == "Default"), snaps[0])
+    base_nam_ports = ((base_snap.get("data") or {}).get("nam") or {}).get("ports") or {}
     prefix = USER_FILES.rstrip("/") + "/"
 
     def win_from_old(old):
@@ -3597,24 +3725,21 @@ def _rewrite_desktop_snapshots(doc, song_title, user_files, nam_target, audio_ta
     created = False
     song_snap = next((s for s in snaps if s.get("name") == song_title), None)
     if song_snap is None:
-        song_snap = copy.deepcopy(default)
+        song_snap = copy.deepcopy(base_snap)
         song_snap["name"] = song_title
         snaps.append(song_snap)
-        doc["current"] = len(snaps) - 1
         created = True
+    snaps[:] = [s for s in snaps if s.get("name") != "Default"]
     matches = [i for i, s in enumerate(snaps) if s.get("name") == song_title]
     if len(matches) != 1:
         raise PipelineError("bundle snapshots.json has %d snapshots named %r" % (len(matches), song_title))
     song_index = matches[0]
+    doc["current"] = song_index
 
     for snap in snaps:
         name = snap.get("name")
         nam = _snapshot_plugin(snap, "nam")
         audio = _snapshot_plugin(snap, "audiofile")
-        if name == "Default":
-            _snapshot_set_param(nam, NAM_MODEL_PARAM, "")
-            _snapshot_set_param(audio, AUDIOFILE_PATH_PARAM, "")
-            continue
         for plugin, uri in ((nam, NAM_MODEL_PARAM), (audio, AUDIOFILE_PATH_PARAM)):
             old, _ = _snapshot_param(plugin, uri)
             if old.startswith(prefix):
@@ -3746,17 +3871,12 @@ def _verify_desktop_bundle(bundle_dir, song_title, nam_target, audio_target, exp
     snap_idx = matches[0]
     if snap_idx != expected["snapshot_index"]:
         problems.append("snapshot index is %d, expected %d" % (snap_idx, expected["snapshot_index"]))
+    if "Default" in names:
+        problems.append("staged snapshots.json still has a Default snapshot")
+    current_snapshot = doc.get("current")
+    if current_snapshot != snap_idx:
+        problems.append("staged snapshots.json current snapshot is %r, expected %d" % (current_snapshot, snap_idx))
     song = snaps[snap_idx]
-    default = next((s for s in snaps if s.get("name") == "Default"), None)
-    if default is None:
-        raise PipelineError("staged snapshots.json has no Default snapshot")
-    default_nam = _snapshot_plugin(default, "nam")
-    default_audio = _snapshot_plugin(default, "audiofile")
-    d_nam, _ = _snapshot_param(default_nam, NAM_MODEL_PARAM)
-    d_audio, _ = _snapshot_param(default_audio, AUDIOFILE_PATH_PARAM)
-    if d_nam != "" or d_audio != "":
-        problems.append("Default snapshot paths are %r/%r, expected empty" % (d_nam, d_audio))
-
     nam = _snapshot_plugin(song, "nam")
     audio = _snapshot_plugin(song, "audiofile")
     nam_path, _ = _snapshot_param(nam, NAM_MODEL_PARAM)
@@ -3800,9 +3920,9 @@ def _verify_desktop_bundle(bundle_dir, song_title, nam_target, audio_target, exp
         "title": BOARD_TITLE,
         "ttl_name": ttl_name,
         "snapshot_index": snap_idx,
+        "current_snapshot": current_snapshot,
         "snapshot_name": song_title,
         "snapshot_names": names,
-        "default_paths": {"nam": d_nam, "audiofile": d_audio},
         "nam_path": nam_path,
         "audiofile_path": audio_path,
         "nam_ports": {k: nam_ports.get(k) for k in ("input_level", "output_level", "quality_scale")},
@@ -4263,11 +4383,16 @@ def cmd_deploy(args):
     print("NAM model %s: %s -> %s" % (nam_name, uploads["nam"][0], nam_target))
     print("Audio backing %s: %s -> %s" % (backing_name, uploads["backing"][0], audio_target))
 
-    live = _materialize_snapshot(base, bundle, song_title, nam_target, audio_target,
-                                 _read_default_nam_levels(base, bundle, opener), opener)
+    base_levels = _read_base_nam_levels(base, bundle, opener)
+    live = _materialize_snapshot(base, bundle, song_title, nam_target, audio_target, base_levels, opener)
     print("Snapshot %r index %d (%s)" % (
         song_title, live["snapshot_index"], "updated existing" if live["updated_existing"] else "created"))
     print("Bound footswitch D via MIDI learn: %s" % live["midi_learn"])
+    removed = _remove_default_snapshot(base, song_title, opener)
+    if removed["removed"]:
+        print("Removed Default snapshot %d; snapshot %r is now index %d" % (
+            removed["removed_index"], song_title, removed["song_index"]))
+    live["snapshot_index"] = removed["song_index"]
 
     save_data = urllib.parse.urlencode({"title": BOARD_TITLE, "asNew": "0"}).encode("utf-8")
     status, _, body = _request(
@@ -4288,7 +4413,8 @@ def cmd_deploy(args):
         raise PipelineError("pedalboard/save saved %r instead of %r" % (saved.get("bundlepath"), bundle))
     print("Saved board %r: %s" % (BOARD_TITLE, saved.get("bundlepath")))
 
-    verified = _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener)
+    verified = _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener,
+                              base_levels=base_levels)
     if live.get("audio_outputs", {}).get("length", 0) <= 0:
         print("Note: Audio File live length output was not observed; path acceptance came from MOD-UI patch_set feedback.")
     else:
@@ -4648,10 +4774,10 @@ def _rehearsal_set_key(section):
 
 
 def _rehearsal_snapshot_name(song_title, section_name=None):
-    base = REHEARSAL_SNAPSHOT_PREFIX + clean_name(song_title)
-    if section_name:
-        base += " - " + clean_name(section_name)
-    return base
+    # Section first so the MOD-UI Snapshots menu and the Pi-Stomp title bar
+    # lead with the section name; the song title is clipped on the LCD.
+    label = clean_name(section_name) if section_name else "Whole"
+    return label + " - " + REHEARSAL_SNAPSHOT_PREFIX + clean_name(song_title)
 
 
 def _rehearsal_file_base(song_title, section_name=None):
@@ -4809,6 +4935,9 @@ def _assemble_rehearsal_set(song_dir, song_title, state, job_id, stem_info, plan
                     ok = False
                     break
         if ok:
+            existing["snapshot_name"] = _rehearsal_snapshot_name(song_title, section_name)
+            existing["original_section_name"] = (
+                section.get("original_name", section_name) if section else None)
             print("Reusing rehearsal set %s (%d files, %d frames each)" % (
                 key, len(files), existing.get("total_frames", 0)))
             return existing
@@ -4874,6 +5003,7 @@ def _assemble_rehearsal_set(song_dir, song_title, state, job_id, stem_info, plan
         "kind": "section" if section else "whole",
         "song": song_title,
         "snapshot_name": snapshot_name,
+        "original_section_name": section.get("original_name", section_name) if section else None,
         "section": plan["section"],
         "countin": dict(REHEARSAL_COUNTIN),
         "config": config,
@@ -4899,16 +5029,48 @@ def _assemble_rehearsal_set(song_dir, song_title, state, job_id, stem_info, plan
     return entry
 
 
+def _stem_cycler_missing(info):
+    """Return what the installed Stem Cycler lacks for the one-switch board."""
+    if not isinstance(info, dict) or not info.get("valid") or not info.get("binary"):
+        return ["valid binary"]
+    missing = []
+    control = (info.get("ports") or {}).get("control") or {}
+    inputs = {p.get("symbol") for p in (control.get("input") or []) if isinstance(p, dict)}
+    outputs = {p.get("symbol") for p in (control.get("output") or []) if isinstance(p, dict)}
+    if "state" not in outputs:
+        missing.append("port state")
+    for symbol in ("flip_bass", "flip_drums", "flip_vocals"):
+        if symbol not in inputs:
+            missing.append("port %s" % symbol)
+    version = str(info.get("version") or "").strip()
+    if version not in ("1.2", "1.2.0"):
+        missing.append("version 1.2.0 (got %r)" % version)
+    gui = info.get("gui") or {}
+    for key in ("resourcesDirectory", "iconTemplate", "settingsTemplate", "javascript", "stylesheet"):
+        if not str(gui.get(key) or "").strip():
+            missing.append("gui %s" % key)
+    if "state" not in (gui.get("monitoredOutputs") or []):
+        missing.append("gui monitoredOutputs state")
+    return missing
+
+
 def _ensure_stem_cycler_installed(base, opener, repo_dir, bundle_path=None):
     url = base + "/effect/get?uri=" + urllib.parse.quote(STEM_CYCLER_URI, safe="")
     status, _, body = _request(opener, "GET", url, timeout=30)
+    installed = {}
     if status == 200:
         try:
-            info = json.loads(body.decode("utf-8"))
+            installed = json.loads(body.decode("utf-8"))
         except ValueError:
-            info = {}
-        if info.get("valid") and info.get("binary"):
-            return {"installed": False, "binary": info.get("binary"), "version": info.get("version")}
+            installed = {}
+    missing = _stem_cycler_missing(installed)
+    if not missing:
+        return {"installed": False, "binary": installed.get("binary"),
+                "version": installed.get("version"), "gui": installed.get("gui"),
+                "checked": True}
+    if installed.get("valid") and installed.get("binary"):
+        print("Stem Cycler %s needs %s; installing the new bundle" % (
+            installed.get("version"), ", ".join(missing)))
     if bundle_path:
         if not os.path.isfile(bundle_path):
             raise PipelineError("Stem Cycler bundle not found: %s" % bundle_path)
@@ -4925,16 +5087,31 @@ def _ensure_stem_cycler_installed(base, opener, repo_dir, bundle_path=None):
         archive = os.path.join(repo_dir, "stem-cycler.lv2", "build", "stem-cycler.lv2.tar.gz")
         script = os.path.join(repo_dir, "stem-cycler.lv2", "build-aarch64.sh")
         if not os.path.isfile(script):
-            raise PipelineError("Stem Cycler is not installed, no bundle archive was found, and build recipe not found: %s" % script)
+            raise PipelineError("Stem Cycler lacks the new bundle, no bundle archive was found, and build recipe not found: %s" % script)
         env = os.environ.copy()
-        engine = shutil.which("podman") or shutil.which("docker")
+        # Name the engine that actually answers: build-aarch64.sh prefers podman
+        # whenever it is installed, even if podman cannot reach a runtime.
+        engine = None
+        for candidate in (shutil.which("podman"), shutil.which("docker")):
+            if not candidate:
+                continue
+            try:
+                probe = subprocess.run([candidate, "images"], capture_output=True, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if probe.returncode == 0:
+                engine = candidate
+                break
         if engine:
+            env.setdefault("ENGINE", os.path.basename(engine))
             probe = subprocess.run([engine, "image", "exists", "localhost/carla-cross:bookworm"],
                                    capture_output=True, timeout=60)
             if probe.returncode == 0:
                 env.setdefault("IMAGE", "localhost/carla-cross:bookworm")
         print("Building Stem Cycler aarch64 bundle with %s" % script)
-        proc = subprocess.run(["bash", script], cwd=os.path.join(repo_dir, "stem-cycler.lv2"), env=env,
+        # Run the recipe by name: Git Bash mangles a Windows script path passed
+        # to bash as C:\... into one unreadable argument.
+        proc = subprocess.run(["bash", "build-aarch64.sh"], cwd=os.path.join(repo_dir, "stem-cycler.lv2"), env=env,
                               capture_output=True, text=True, timeout=900)
         if proc.returncode != 0:
             raise PipelineError("Stem Cycler build failed: %s" % (proc.stderr or proc.stdout)[-500:])
@@ -4956,7 +5133,7 @@ def _ensure_stem_cycler_installed(base, opener, repo_dir, bundle_path=None):
         raise PipelineError("Stem Cycler install failed: HTTP %s %s" % (status, text[:300]))
     info = None
     last = None
-    for attempt in range(6):
+    for attempt in range(8):
         time.sleep(0.8 + 0.4 * attempt)
         status, _, body = _request(opener, "GET", url, timeout=30)
         if status != 200:
@@ -4967,14 +5144,19 @@ def _ensure_stem_cycler_installed(base, opener, repo_dir, bundle_path=None):
         except ValueError:
             last = body[:200].decode("utf-8", "replace")
             continue
-        if info.get("valid") and info.get("binary"):
+        missing_after = _stem_cycler_missing(info)
+        if not missing_after:
             break
-        last = repr(info)[:200]
-    if not info or not info.get("valid") or not info.get("binary"):
-        raise PipelineError("Stem Cycler is not valid after install: %s" % (last or "no reply"))
+        last = ", ".join(missing_after)
+    if not info:
+        raise PipelineError("Stem Cycler has no effect/get reply after install: %s" % (last or "no reply"))
+    missing_after = _stem_cycler_missing(info)
+    if missing_after:
+        raise PipelineError("Stem Cycler is still missing %s after install" % ", ".join(missing_after))
     return {"installed": True, "built": built_now, "archive": archive,
             "archive_sha256": hashlib.sha256(data).hexdigest(),
-            "binary": info.get("binary"), "version": info.get("version"), "reply": reply}
+            "binary": info.get("binary"), "version": info.get("version"),
+            "gui": info.get("gui"), "reply": reply}
 
 
 def _add_effect(base, opener, instance, uri, x, y):
@@ -5154,15 +5336,26 @@ def _allocate_cycler_tag(state, exclude):
     raise PipelineError("all 127 cycler tags are in use; remove an old Rehearsal Backing snapshot first")
 
 
+def _apply_rehearsal_player_settings(sender, observer, instance, loop_start_percent,
+                                     loop_end_percent, cv_mode):
+    # Loading a file into Audio File Plus resets the transport and loop values
+    # asynchronously when decoding finishes, so the final parked values are
+    # written again after the file length settles.
+    for sym, value in (("host_sync", 0), ("loop_mode", 1), ("keep_loop_on_track", 0),
+                       ("quad_channels", 0), ("volume", 100),
+                       ("seek", 100), ("loop_start", loop_start_percent),
+                       ("loop_end", loop_end_percent)):
+        _modui_param_set(sender, observer, instance + "/" + sym, value)
+    _modui_param_set(sender, observer, instance + "/:bypass", 1 if cv_mode == "bypass" else 0)
+
+
 def _configure_rehearsal_player(sender, observer, role, instance, targets, loop_start_percent,
                                   loop_end_percent, cv_mode):
-    # Loading a file into Audio File Plus can reset the transport and loop
-    # values, so write final parked settings after the path. The plugin
-    # processes during the load (bypass off, volume 0) so the path and loop
-    # settings take effect before bypass is applied for bypass CV mode.
-    # Enabled is MOD-UI's designated bypass port, so it is driven only through
-    # :bypass here and by the run CV map; param_set on enabled is rejected by
-    # MOD-UI while its websocket still echoes the requested value.
+    # The plugin processes during the load (bypass off, volume 0) so the path
+    # and loop settings take effect before bypass is applied for bypass CV
+    # mode. Enabled is MOD-UI's designated bypass port, so it is driven only
+    # through :bypass here and by the run CV map; param_set on enabled is
+    # rejected by MOD-UI while its websocket still echoes the requested value.
     target = targets[role]
     _modui_param_set(sender, observer, instance + "/:bypass", 0)
     for sym, value in (("host_sync", 0), ("loop_mode", 1), ("keep_loop_on_track", 0),
@@ -5171,12 +5364,152 @@ def _configure_rehearsal_player(sender, observer, role, instance, targets, loop_
                        ("loop_end", loop_end_percent)):
         _modui_param_set(sender, observer, instance + "/" + sym, value)
     _modui_patch_set(sender, observer, instance, AUDIOFILE_PATH_PARAM, target)
-    for sym, value in (("host_sync", 0), ("loop_mode", 1), ("keep_loop_on_track", 0),
-                       ("quad_channels", 0), ("volume", 100),
-                       ("seek", 100), ("loop_start", loop_start_percent),
-                       ("loop_end", loop_end_percent)):
-        _modui_param_set(sender, observer, instance + "/" + sym, value)
-    _modui_param_set(sender, observer, instance + "/:bypass", 1 if cv_mode == "bypass" else 0)
+    _apply_rehearsal_player_settings(sender, observer, instance, loop_start_percent,
+                                     loop_end_percent, cv_mode)
+
+
+def _wait_rehearsal_files_loaded(base, entry, timeout=30.0):
+    frames = int(entry.get("total_frames") or 0)
+    rate = float(entry.get("sample_rate") or 44100.0)
+    seconds = frames / rate if frames else 0.0
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        try:
+            live = _read_rehearsal_live(base, settle=0.25)
+        except PipelineError:
+            time.sleep(0.25)
+            continue
+        lengths = {}
+        ready = True
+        for name in ("drums", "bass", "vocals", "click"):
+            value = ((live.get("players") or {}).get(name, {}).get("outputs") or {}).get("length")
+            lengths[name] = value
+            if value is None or float(value) <= 0:
+                ready = False
+                break
+            got = float(value)
+            if not ((seconds > 0 and abs(got - seconds) <= max(0.05, seconds * 0.002)) or
+                    (frames > 0 and abs(got - frames) <= max(2.0, frames * 0.002))):
+                ready = False
+                break
+        if ready:
+            return lengths
+        last = lengths
+        time.sleep(0.25)
+    raise PipelineError("player files did not finish loading for %r within %.0fs: %r (expected %.3fs or %d frames)" % (
+        entry.get("snapshot_name"), timeout, last, seconds, frames))
+
+
+def _wait_rehearsal_player_lengths(base, targets=None, timeout=30.0, stable_seconds=0.8):
+    deadline = time.time() + timeout
+    last = None
+    previous = None
+    stable_since = None
+    while time.time() < deadline:
+        try:
+            live = _read_rehearsal_live(base, settle=0.25)
+        except PipelineError as exc:
+            last = str(exc)
+            time.sleep(0.25)
+            continue
+        lengths = {}
+        ready = True
+        for name in ("drums", "bass", "vocals", "click"):
+            player = (live.get("players") or {}).get(name) or {}
+            value = (player.get("outputs") or {}).get("length")
+            lengths[name] = value
+            if value is None or float(value) <= 0:
+                ready = False
+                break
+            raw = (player.get("parameters") or {}).get(AUDIOFILE_PATH_PARAM)
+            path = raw[-1] if isinstance(raw, (list, tuple)) and raw else raw
+            if targets and targets.get(name) and path != targets[name]:
+                ready = False
+                break
+        last = lengths
+        if ready:
+            values = [float(v) for v in lengths.values()]
+            if max(values) - min(values) <= max(0.05, max(values) * 0.002):
+                if previous and all(abs(float(lengths[name]) - previous[name]) <= max(
+                        0.05, previous[name] * 0.002) for name in lengths):
+                    if stable_since is None:
+                        stable_since = time.time()
+                    elif time.time() - stable_since >= stable_seconds:
+                        return {name: float(value) for name, value in lengths.items()}
+                else:
+                    stable_since = None
+                previous = {name: float(value) for name, value in lengths.items()}
+            else:
+                stable_since = None
+                previous = None
+        else:
+            stable_since = None
+            previous = None
+        time.sleep(0.25)
+    raise PipelineError("snapshot 0 player files did not finish loading within %.0fs: %r" % (timeout, last))
+
+
+def _settle_rehearsal_player_settings(base, sender, observer, entry, cv_mode,
+                                      stable_seconds=1.2, timeout=30.0, expected_seconds=None):
+    frames = int(entry.get("total_frames") or 0)
+    rate = float(entry.get("sample_rate") or 44100.0)
+    if expected_seconds is not None:
+        seconds = float(expected_seconds)
+    else:
+        seconds = frames / rate if frames else 0.0
+    expected_loop = float(entry["loop_start_percent"])
+    expected_end = float(entry["loop_end_percent"])
+    deadline = time.time() + timeout
+    stable_since = None
+    last = None
+    while time.time() < deadline:
+        try:
+            live = _read_rehearsal_live(base, settle=0.25)
+        except PipelineError as exc:
+            last = str(exc)
+            time.sleep(0.25)
+            continue
+        lengths_ok = True
+        params_ok = True
+        last = {}
+        for name in ("drums", "bass", "vocals", "click"):
+            player = (live.get("players") or {}).get(name) or {}
+            outputs = player.get("outputs") or {}
+            ports = player.get("ports") or {}
+            value = outputs.get("length")
+            last[name] = {"length": value, "loop_start": ports.get("loop_start"),
+                          "loop_end": ports.get("loop_end"), "volume": ports.get("volume")}
+            if value is None or float(value) <= 0:
+                lengths_ok = False
+            else:
+                got = float(value)
+                if not ((seconds > 0 and abs(got - seconds) <= max(0.05, seconds * 0.002)) or
+                        (frames > 0 and abs(got - frames) <= max(2.0, frames * 0.002))):
+                    lengths_ok = False
+            try:
+                if abs(float(ports.get("loop_start")) - expected_loop) > 0.0005:
+                    params_ok = False
+                if abs(float(ports.get("loop_end")) - expected_end) > 0.0005:
+                    params_ok = False
+                if abs(float(ports.get("volume")) - 100.0) > 0.6:
+                    params_ok = False
+            except (TypeError, ValueError):
+                params_ok = False
+        if lengths_ok and params_ok:
+            if stable_since is None:
+                stable_since = time.time()
+            elif time.time() - stable_since >= stable_seconds:
+                return live
+        else:
+            stable_since = None
+            if lengths_ok:
+                for _role, instance in REHEARSAL_PLAYERS:
+                    _apply_rehearsal_player_settings(
+                        sender, observer, instance, expected_loop, expected_end, cv_mode)
+        time.sleep(0.25)
+    raise PipelineError("player settings did not settle for %r within %.0fs: %r" % (
+        entry.get("snapshot_name"), timeout, last))
 
 
 def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_levels, opener, cv_mode="enabled", timeout=900):
@@ -5219,9 +5552,32 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
     forbidden = ["stem backing"]
     if "stem backing" in ttl.lower():
         problems.append("board TTL uses forbidden stem backing wording")
-    base_snapshot = next((s for s in snaps if s.get("name") == "Default"), None)
-    if base_snapshot is None:
-        problems.append("bundle has no Default snapshot")
+    if any(s.get("name") == "Default" for s in snaps):
+        problems.append("bundle still has an empty Default snapshot")
+    names_in_order = [s.get("name") for s in snaps]
+    expected_titles = [entry["snapshot_name"] for entry in expected_sets]
+    current_index = snapshots_doc.get("current")
+    if current_index is not None and int(current_index) != 0:
+        problems.append("saved current snapshot is %s, expected 0" % current_index)
+    if expected_titles and (not snaps or (
+            set(names_in_order) == set(expected_titles)
+            and snaps[0].get("name") != expected_titles[0])):
+        problems.append("snapshot 0 is %r, expected whole song %r" % (
+            snaps[0].get("name") if snaps else None, expected_titles[0]))
+    present_expected = [name for name in names_in_order if name in set(expected_titles)]
+    if present_expected != expected_titles:
+        problems.append("snapshot names are %r, expected order %r" % (
+            present_expected, expected_titles))
+    songs = {entry.get("song") for entry in expected_sets if entry.get("song")}
+    for song in songs:
+        old_whole = REHEARSAL_SNAPSHOT_PREFIX + clean_name(song)
+        old_prefix = old_whole + " - "
+        for name in names_in_order:
+            if name == old_whole or (name and name.startswith(old_prefix)):
+                problems.append("bundle still has old-format snapshot %r" % name)
+    tags_expected = {int(entry["tag"]) for entry in expected_sets if entry.get("tag") is not None}
+    if len(tags_expected) > 1:
+        problems.append("expected one per-song tag shared by all snapshots, got %r" % sorted(tags_expected))
 
     def player_param(data, inst, uri):
         entry = ((data.get(inst) or {}).get("parameters") or {}).get(uri)
@@ -5233,6 +5589,11 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
         title = entry["snapshot_name"]
         if "rehearsal" not in title.lower() or "stem backing" in title.lower():
             problems.append("snapshot name %r does not use rehearsing wording" % title)
+        if entry.get("song"):
+            section_name = (entry.get("section") or {}).get("name") if entry.get("kind") == "section" else None
+            expected_title = _rehearsal_snapshot_name(entry["song"], section_name)
+            if title != expected_title:
+                problems.append("snapshot name %r is not section-first %r" % (title, expected_title))
         matches = [s for s in snaps if s.get("name") == title]
         if len(matches) != 1:
             problems.append("snapshots.json has %d entries named %r (expected 1)" % (len(matches), title))
@@ -5285,6 +5646,11 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
             problems.append("snapshot %r cycler tag is %r, expected %r" % (title, cports.get("tag"), entry["tag"]))
         if "next" not in cports or abs(float(cports["next"]) - 0.5) > 0.0005:
             problems.append("snapshot %r cycler next is %r, expected 0.5" % (title, cports.get("next")))
+        for flip in STEM_CYCLER_FLIPS:
+            got = cports.get(flip)
+            if got is None or abs(float(got) - STEM_CYCLER_FLIP_NEUTRAL) > 0.0005:
+                problems.append("snapshot %r cycler %s is %r, expected %s" % (
+                    title, flip, got, STEM_CYCLER_FLIP_NEUTRAL))
 
     expected_cv = {}
     for source_sym, label, instance, port, minimum, maximum, _value in _rehearsal_cv_maps(cv_mode):
@@ -5342,6 +5708,15 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
     cycler_block = blocks.get("cycler")
     if cycler_block is None or ("<" + STEM_CYCLER_URI + ">") not in cycler_block:
         problems.append("TTL cycler block does not use Stem Cycler")
+    for flip in STEM_CYCLER_FLIPS:
+        flip_block = blocks.get("cycler/" + flip)
+        if flip_block is None:
+            problems.append("TTL lacks cycler/%s port value" % flip)
+            continue
+        match = re.search(r"ingen:value\s+([-+0-9.eE]+)", flip_block)
+        if match is None or abs(float(match.group(1)) - STEM_CYCLER_FLIP_NEUTRAL) > 0.0005:
+            problems.append("TTL cycler/%s is %r, expected %s" % (
+                flip, match.group(1) if match else None, STEM_CYCLER_FLIP_NEUTRAL))
     bindings = re.findall(r"<([^>\s/]+/[^>\s]+)>\s*[^<]*?midi:binding \[([^\]]*)\]", ttl, flags=re.S)
     found = []
     for port_name, body in bindings:
@@ -5349,13 +5724,14 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
         cc = re.search(r"midi:controllerNumber\s+(\d+)", body)
         if ch and cc:
             found.append({"port": port_name, "channel": int(ch.group(1)), "controller": int(cc.group(1))})
-    expected_binding = {"port": "cycler/next", "channel": 13, "controller": 63}
+    expected_binding = {"port": "cycler/next", "channel": 13, "controller": 61}
     if found != [expected_binding]:
-        problems.append("expected exactly cycler/next MIDI channel 13 CC 63, got %r" % (found,))
+        problems.append("expected exactly cycler/next MIDI channel 13 CC 61, got %r" % (found,))
     if problems:
         raise PipelineError("Rehearsal Backing bundle verification failed: " + "; ".join(problems))
     return {
         "ttl_name": ttl_name,
+        "current_snapshot": None if current_index is None else int(current_index),
         "snapshot_names": [s.get("name") for s in snaps],
         "snapshots": {entry["snapshot_name"]: entry["snapshot_index"] for entry in expected_sets},
         "cycler_cv_maps": sorted(expected_cv),
@@ -5364,6 +5740,118 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
         "connections": ["%s -> %s" % pair for pair in arcs],
         "cv_mode": cv_mode,
     }
+
+
+def _settle_snapshot_zero_after_load(base, owner, cv_mode):
+    # MOD-UI's pedalboard/save recaptures the current snapshot with snapshot_save,
+    # and the final snapshot 0 load reloads that snapshot's files after the
+    # snapshot loop's websockets have closed; restore its own player settings
+    # and wait for them to stay put so the recaptured snapshot 0 keeps its values.
+    host, port = _ui_host_port(base)
+    sender = _WebSocket(host, port)
+    time.sleep(0.4)
+    observer = _WebSocket(host, port)
+    time.sleep(0.5)
+    try:
+        expected_seconds = None
+        if int(owner.get("total_frames") or 0) > 0:
+            _wait_rehearsal_files_loaded(base, owner)
+        else:
+            lengths = _wait_rehearsal_player_lengths(base, targets=owner.get("targets"))
+            expected_seconds = lengths.get("drums")
+        for _role, instance in REHEARSAL_PLAYERS:
+            _apply_rehearsal_player_settings(
+                sender, observer, instance,
+                owner["loop_start_percent"], owner["loop_end_percent"], cv_mode)
+        _settle_rehearsal_player_settings(
+            base, sender, observer, owner, cv_mode, expected_seconds=expected_seconds)
+        _park_cycler_flips(sender, observer)
+        tag = owner.get("tag")
+        if tag is not None:
+            _reset_cycler_state(sender, observer, tag)
+            time.sleep(0.25)
+        _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/next", 0.5)
+        time.sleep(0.35)
+    finally:
+        try:
+            observer.close()
+        finally:
+            sender.close()
+
+
+def _rehearsal_song_snapshot(name, song_title):
+    clean = clean_name(song_title)
+    old_whole = REHEARSAL_SNAPSHOT_PREFIX + clean
+    new_suffix = " - " + REHEARSAL_SNAPSHOT_PREFIX + clean
+    return name == old_whole or name.startswith(old_whole + " - ") or name.endswith(new_suffix)
+
+
+def _snapshot_list(base, opener):
+    raw = _json_request(opener, "GET", base + "/snapshot/list", timeout=20)
+    return {int(idx): name for idx, name in raw.items()}
+
+
+def _snapshot_zero_owner(base, bundle, snapshots, entries, opener):
+    name = snapshots.get(0)
+    if not name:
+        return None
+    for entry in entries:
+        if entry.get("snapshot_name") == name:
+            return {
+                "snapshot_name": name,
+                "loop_start_percent": float(entry["loop_start_percent"]),
+                "loop_end_percent": float(entry["loop_end_percent"]),
+                "total_frames": int(entry.get("total_frames") or 0),
+                "sample_rate": float(entry.get("sample_rate") or 44100.0),
+                "tag": entry.get("tag"),
+                "targets": dict(entry.get("targets") or {}),
+            }
+    snaps = _read_bundle_snapshots(base, bundle, opener)
+    if not snaps:
+        raise PipelineError("snapshot 0 %r is not in this build and the saved bundle has no snapshots.json" % name)
+    snap = next((item for item in snaps if item.get("name") == name), snaps[0])
+    data = snap.get("data") or {}
+    paths = {}
+    loop_start = None
+    loop_end = None
+    for role, _instance in REHEARSAL_PLAYERS:
+        pdata = data.get(role) or {}
+        raw = ((pdata.get("parameters") or {}).get(AUDIOFILE_PATH_PARAM))
+        if isinstance(raw, (list, tuple)) and raw:
+            paths[role] = raw[0]
+        elif raw is not None:
+            paths[role] = raw
+        ports = pdata.get("ports") or {}
+        if loop_start is None and ports.get("loop_start") is not None:
+            loop_start = float(ports["loop_start"])
+        if loop_end is None and ports.get("loop_end") is not None:
+            loop_end = float(ports["loop_end"])
+    if loop_start is None or loop_end is None:
+        raise PipelineError("snapshot 0 %r lacks stored player loop points" % name)
+    tag_raw = ((data.get("cycler") or {}).get("ports") or {}).get("tag")
+    tag = int(round(float(tag_raw))) if tag_raw is not None else None
+    return {
+        "snapshot_name": name,
+        "loop_start_percent": loop_start,
+        "loop_end_percent": loop_end,
+        "total_frames": 0,
+        "sample_rate": 44100.0,
+        "tag": tag,
+        "targets": paths,
+    }
+
+
+def _choose_rehearsal_song_tag(rehearsal, song_title, snapshot_tag_by_name, existing_tags, state):
+    song_tag = rehearsal.get("song_tag")
+    if isinstance(song_tag, int) and 1 <= song_tag <= 127:
+        return song_tag
+    candidates = [(name, tag) for name, tag in snapshot_tag_by_name.items()
+                  if _rehearsal_song_snapshot(name, song_title)]
+    whole_names = {_rehearsal_snapshot_name(song_title),
+                   REHEARSAL_SNAPSHOT_PREFIX + clean_name(song_title)}
+    if candidates:
+        return next((tag for name, tag in candidates if name in whole_names), candidates[0][1])
+    return _allocate_cycler_tag(state, set(existing_tags))
 
 
 def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, file_base, hostname, opener):
@@ -5388,7 +5876,9 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
     uploads = {}
     try:
         cycler = _ensure_stem_cycler_installed(base, opener, repo_dir, getattr(args, "cycler_bundle", None))
-        print("Stem Cycler: %s (%s)" % ("installed now" if cycler.get("installed") else "already installed", cycler.get("binary")))
+        print("Stem Cycler: %s version %s (%s)" % (
+            "installed now" if cycler.get("installed") else "already current",
+            cycler.get("version"), cycler.get("binary")))
         nam_target = USER_FILES + "/" + NAM_FOLDER + "/" + os.path.basename(nam_path)
         uploads["nam"] = _upload_user_file(file_base, NAM_FOLDER, nam_path, opener)[0]
         set_targets = []
@@ -5434,38 +5924,17 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
         observer = _WebSocket(host, port)
         time.sleep(0.5)
         try:
+            _park_cycler_flips(sender, observer)
             midi_learn = _modui_learn_footswitch_d(
                 base, observer, opener, instance=STEM_CYCLER_INSTANCE, port="next",
-                label="Next", value=0.5)
-            print("Bound footswitch D to cycler next: %s" % midi_learn)
-            snapshots = _json_request(opener, "GET", base + "/snapshot/list", timeout=20)
-            name_to_id = {name: int(idx) for idx, name in snapshots.items()}
-            if existing_board:
-                base_levels = _read_default_nam_levels(base, bundle, opener)
-            else:
-                base_levels = rehearsal.get("nam_levels") or {"input_level": 0.0, "output_level": 0.0}
-            if not existing_board:
-                if "Default" in name_to_id:
-                    _json_request(opener, "GET", base + "/snapshot/load?id=%d" % name_to_id["Default"], timeout=30)
-                    time.sleep(0.4)
-                _modui_param_set(sender, observer, NAM_INSTANCE + "/input_level", base_levels["input_level"])
-                _modui_param_set(sender, observer, NAM_INSTANCE + "/output_level", base_levels["output_level"])
-                for _name, instance in REHEARSAL_PLAYERS:
-                    _modui_param_set(sender, observer, instance + "/:bypass", 1 if cv_mode == "bypass" else 0)
-                    for sym, value in (("host_sync", 0), ("loop_mode", 1), ("keep_loop_on_track", 0),
-                                       ("quad_channels", 0), ("volume", 100),
-                                       ("seek", 100), ("loop_start", 0), ("loop_end", 100)):
-                        _modui_param_set(sender, observer, instance + "/" + sym, value)
-                # MIDI learn may leave a Next edge latched; two tag changes reset
-                # the cycler to state 000 before the Default snapshot records it.
-                _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/tag", 1.0)
-                _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/tag", 0.0)
-                _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/next", 0.5)
-                if not _json_request(opener, "POST", base + "/snapshot/save", payload=None, timeout=30):
-                    raise PipelineError("snapshot/save for Default failed")
-                print("Saved Default snapshot for Rehearsal Backing")
+                label="Next", value=0.5, controller=61, channel=14)
+            print("Bound footswitch B (MIDI channel 14, CC 61) to cycler next: %s" % midi_learn)
+            snapshots = _snapshot_list(base, opener)
+            name_to_id = {name: idx for idx, name in snapshots.items()}
             existing_tags = {}
-            for name, idx in name_to_id.items():
+            snapshot_tag_by_name = {}
+            for idx in sorted(snapshots):
+                name = snapshots[idx]
                 if name == "Default":
                     continue
                 try:
@@ -5474,11 +5943,24 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
                     live_tag = _read_rehearsal_live(base, settle=0.35)
                     tag_val = live_tag["cycler"]["ports"].get("tag")
                     if tag_val is not None:
-                        existing_tags[int(round(tag_val))] = name
+                        tag_int = int(round(tag_val))
+                        existing_tags[tag_int] = name
+                        snapshot_tag_by_name[name] = tag_int
                 except PipelineError:
                     pass
-            if not existing_tags and not (rehearsal.get("snapshot_tags") or {}):
-                existing_tags[0] = "Default"
+            recorded_levels = rehearsal.get("nam_levels") or (rehearsal.get("deploy") or {}).get("nam_levels")
+            if isinstance(recorded_levels, dict):
+                base_levels = {
+                    "input_level": float(recorded_levels.get("input_level", 0.0)),
+                    "output_level": float(recorded_levels.get("output_level", 0.0)),
+                }
+            elif existing_board:
+                base_levels = _read_snapshot_nam_levels(base, bundle, opener, 0)
+            else:
+                base_levels = {"input_level": 0.0, "output_level": 0.0}
+            song_tag = _choose_rehearsal_song_tag(
+                rehearsal, song_title, snapshot_tag_by_name, existing_tags, state)
+            print("Song tag %d shared by every snapshot of %r" % (song_tag, song_title))
             snapshot_results = []
             tags_map = rehearsal.setdefault("snapshot_tags", {})
             for entry, targets in set_targets:
@@ -5487,10 +5969,18 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
                     snap_id = name_to_id[title]
                     _json_request(opener, "GET", base + "/snapshot/load?id=%d" % snap_id, timeout=30)
                     time.sleep(0.6)
+                    # Snapshots saved before Stem Cycler 1.2 hold flips at 0.0;
+                    # loading one now toggles stems on the low edge. Bounce Tag
+                    # to return the mix to 000 before writing player ports.
+                    loaded_tag = _read_rehearsal_live(base, settle=0.3)["cycler"]["ports"].get("tag")
+                    if loaded_tag is not None:
+                        _reset_cycler_state(sender, observer, float(round(loaded_tag)))
+                        time.sleep(0.25)
                 else:
-                    _json_request(opener, "GET", base + "/snapshot/load?id=%d" % name_to_id.get("Default", 0), timeout=30)
-                    time.sleep(0.5)
+                    # Never use the old empty Default snapshot as a template:
+                    # every value below is written explicitly from the set record.
                     snap_id = None
+                    time.sleep(0.3)
                 _modui_patch_set(sender, observer, NAM_INSTANCE, NAM_MODEL_PARAM, nam_target)
                 _modui_param_set(sender, observer, NAM_INSTANCE + "/input_level", base_levels["input_level"])
                 _modui_param_set(sender, observer, NAM_INSTANCE + "/output_level", base_levels["output_level"])
@@ -5498,19 +5988,16 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
                     _configure_rehearsal_player(
                         sender, observer, role, instance, targets,
                         entry["loop_start_percent"], entry["loop_end_percent"], cv_mode)
-                exclude = set(existing_tags)
-                current_tag_val = None
-                try:
-                    live_now = _read_rehearsal_live(base, settle=0.35)
-                    current_tag_val = live_now["cycler"]["ports"].get("tag")
-                except PipelineError:
-                    pass
-                if current_tag_val is not None:
-                    exclude.add(int(round(current_tag_val)))
-                tag = _allocate_cycler_tag(state, exclude)
-                _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/tag", float(tag))
+                _wait_rehearsal_files_loaded(base, entry)
+                for role, instance in REHEARSAL_PLAYERS:
+                    _apply_rehearsal_player_settings(
+                        sender, observer, instance,
+                        entry["loop_start_percent"], entry["loop_end_percent"], cv_mode)
+                _settle_rehearsal_player_settings(base, sender, observer, entry, cv_mode)
+                _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/tag", float(song_tag))
                 time.sleep(0.25)
                 _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/next", 0.5)
+                _park_cycler_flips(sender, observer)
                 time.sleep(0.35)
                 if snap_id is None:
                     saveas = _json_request(
@@ -5522,18 +6009,67 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
                     if not _json_request(opener, "POST", base + "/snapshot/save", payload=None, timeout=30):
                         raise PipelineError("snapshot/save for %r failed" % title)
                 name_to_id[title] = snap_id
-                tags_map[title] = tag
-                existing_tags[tag] = title
+                tags_map[title] = song_tag
                 entry["snapshot_index"] = snap_id
-                entry["tag"] = tag
+                entry["tag"] = song_tag
                 entry["targets"] = {name: targets[name] for name, _inst in REHEARSAL_PLAYERS}
-                snapshot_results.append({"name": title, "index": snap_id, "tag": tag})
-                print("Saved snapshot %r index %d with cycler tag %d" % (title, snap_id, tag))
+                snapshot_results.append({"name": title, "index": snap_id, "tag": song_tag})
+                print("Saved snapshot %r index %d with cycler tag %d" % (title, snap_id, song_tag))
+            rehearsal["song_tag"] = song_tag
+            rehearsal["snapshot_tags"] = {entry["snapshot_name"]: song_tag for entry, _ in set_targets}
         finally:
             try:
                 observer.close()
             finally:
                 sender.close()
+        expected_titles = [entry["snapshot_name"] for entry, _ in set_targets]
+        removed_snapshots = []
+        while True:
+            snaps = _snapshot_list(base, opener)
+            if len(snaps) <= 1:
+                break
+            target = None
+            for idx in sorted(snaps):
+                name = snaps[idx]
+                if name in expected_titles:
+                    continue
+                if name == "Default" or _rehearsal_song_snapshot(name, song_title):
+                    target = (idx, name)
+                    break
+            if target is None:
+                break
+            removed = _json_request(opener, "GET", base + "/snapshot/remove?id=%d" % target[0], timeout=30)
+            if not removed:
+                raise PipelineError("snapshot/remove refused %r" % target[1])
+            removed_snapshots.append(target[1])
+            time.sleep(0.3)
+        if removed_snapshots:
+            print("Removed snapshots: %s" % ", ".join(removed_snapshots))
+        snaps = _snapshot_list(base, opener)
+        name_to_id = {name: idx for idx, name in snaps.items()}
+        missing_titles = [title for title in expected_titles if title not in name_to_id]
+        if missing_titles:
+            raise PipelineError("saved snapshots lack %s" % ", ".join(missing_titles))
+        ordered = sorted((name_to_id[title], title) for title in expected_titles)
+        if [title for _idx, title in ordered] != expected_titles:
+            raise PipelineError("snapshot order is %r, expected %r" % (
+                [title for _idx, title in ordered], expected_titles))
+        if set(snaps.values()) == set(expected_titles) and snaps.get(0) != expected_titles[0]:
+            raise PipelineError("snapshot 0 is %r, expected whole song %r" % (
+                snaps.get(0), expected_titles[0]))
+        owner = _snapshot_zero_owner(
+            base, bundle, snaps, [entry for entry, _targets in set_targets], opener)
+        loaded = _json_request(opener, "GET", base + "/snapshot/load?id=0", timeout=30)
+        if loaded is False:
+            raise PipelineError("snapshot/load?id=0 was refused")
+        time.sleep(0.6)
+        print("Loaded snapshot 0: %r" % snaps.get(0))
+        if owner is not None:
+            _settle_snapshot_zero_after_load(base, owner, cv_mode)
+        for entry, _targets in set_targets:
+            entry["snapshot_index"] = name_to_id[entry["snapshot_name"]]
+        for item in snapshot_results:
+            item["index"] = name_to_id[item["name"]]
         save_data = urllib.parse.urlencode({"title": REHEARSAL_BOARD_TITLE, "asNew": "0" if existing_board else "1"}).encode("utf-8")
         status, _, body = _request(
             opener, "POST", base + "/pedalboard/save", data=save_data,
@@ -5554,7 +6090,7 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
         else:
             bundle = saved.get("bundlepath") or bundle
         print("Saved board %r: %s" % (REHEARSAL_BOARD_TITLE, bundle))
-        base_levels = _read_default_nam_levels(base, bundle, opener)
+        base_levels = _read_snapshot_nam_levels(base, bundle, opener, 0)
         verified = _verify_rehearsal_bundle(base, bundle, sets, nam_target, base_levels, opener, cv_mode=cv_mode)
         print("Verified Rehearsal Backing bundle: TTL %s; snapshots %s; CV mode %s; CV ports %s; MIDI %s" % (
             verified["ttl_name"], verified["snapshot_names"], verified["cv_mode"],
@@ -5572,6 +6108,9 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
             "uploads": uploads,
             "nam_target": nam_target,
             "snapshots": snapshot_results,
+            "song_tag": song_tag,
+            "removed_snapshots": removed_snapshots,
+            "snapshot_zero": snaps.get(0),
             "verification": verified,
             "backup": backup,
             "current_before": current_before,
@@ -5636,15 +6175,14 @@ def cmd_rehearsal(args):
     nam_path = _resolve_nam(args, song_dir, state)
     sections_path_arg = getattr(args, "sections", None) or "sections.json"
     sections_path = sections_path_arg if os.path.isabs(sections_path_arg) else os.path.join(song_dir, sections_path_arg)
-    sections = []
-    if getattr(args, "section", None):
-        sections = _read_sections_doc(sections_path)
+    sections = _rehearsal_sections_ordered(_read_sections_doc(sections_path))
     beat_url = "%s/api/jobs/%s/beats" % (stemdeck, urllib.parse.quote(job_id, safe=""))
     grid_doc = _json_request(opener, "GET", beat_url, timeout=30)
     _bar_grid(grid_doc, job.get("duration"))
-    wanted_sections = []
-    for name in getattr(args, "section", None) or []:
-        wanted_sections.append(_find_named_section(sections, name))
+    if getattr(args, "section", None):
+        wanted_sections = [_find_named_section(sections, name) for name in args.section]
+    else:
+        wanted_sections = list(sections)
     if dry:
         print("dry-run: would use StemDeck job %s and NAM %s" % (job_id, nam_path))
         _ensure_export_stems(song_dir, song_title, state, job_id, job, stemdeck, opener,
@@ -5682,6 +6220,8 @@ def cmd_rehearsal(args):
         sets[entry["key"]] = entry
     rehearsal["deploy"] = deploy
     rehearsal["nam_levels"] = deploy.get("nam_levels")
+    # A clean deploy supersedes the failure record of any earlier attempt.
+    rehearsal.pop("last_failure", None)
     rehearsal["updated_utc"] = _utc_now()
     _save_state(song_dir, state)
     print("Rehearsal deploy complete; state saved to %s" % _state_path(song_dir))
@@ -5956,7 +6496,7 @@ def main(argv=None):
     q = sub.add_parser("rehearsal", help="Build and deploy the Rehearsal Backing board on the Pi-Stomp")
     q.add_argument("song")
     q.add_argument("--job", help="StemDeck job id (default: recorded in practice.json)")
-    q.add_argument("--section", action="append", default=[], help="Section name from sections.json for a section set; repeatable")
+    q.add_argument("--section", action="append", default=[], help="Section name from sections.json; omit to build every section in start order")
     q.add_argument("--sections", help="Path to sections.json (default: song folder's sections.json)")
     q.add_argument("--nam", help="Amp capture .nam file (default: from pistomp.txt or practice.json)")
     q.add_argument("--cycler-bundle", help="Stem Cycler aarch64 bundle archive when not already installed")

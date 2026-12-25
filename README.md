@@ -13,7 +13,8 @@ The full, step-by-step instructions are in [`RUNBOOK.md`](RUNBOOK.md) at the rep
 | `RUNBOOK.md` | The complete runbook: what to install, per-song steps, the one-command YouTube import, Pi-Stomp setup and update, the Rehearsal Backing board, mod-host patching, the MOD Desktop practice stage, backup and restore, and limits. |
 | `stem-cycler.lv2/` | Source for the Stem Cycler LV2 plugin used by the Rehearsal Backing board. |
 | `mod-host-cv-fix/` | Patches, build scripts and installer for the Pi-Stomp mod-host CPU monitor and CV mapping fixes. |
-| `test_*.py` | Host tests for the helper stages (`test_sections.py`, `test_youtube.py`, `test_rehearsal.py`) and live Pi-Stomp checks. |
+| `hmi-longpress-repeat/` | Patch, build script and installer for the Pi-Stomp HMI `footswitch_chords.py` hold-repeat change. |
+| `test_*.py` | Host tests for the helper stages (`test_sections.py`, `test_youtube.py`, `test_rehearsal.py`, `test_hmi_longpress_repeat.py`, `test_practice_board.py`) and live Pi-Stomp checks. |
 | `songs/<Artist - Title>/` | Per-song configuration and tone notes. |
 
 ## Song configuration and notes
@@ -68,10 +69,13 @@ RUNBOOK.md
 guitar_pipeline.py
 pistomp_backup.py
 mod-host-cv-fix/
+hmi-longpress-repeat/
 stem-cycler.lv2/
 test_audiofile_plus.py
+test_hmi_longpress_repeat.py
 test_modhost_cv.py
 test_pistomp_endpoints.py
+test_practice_board.py
 test_rehearsal.py
 test_rehearsal_live.py
 test_sections.py

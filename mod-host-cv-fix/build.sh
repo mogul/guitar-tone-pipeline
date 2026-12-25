@@ -69,7 +69,7 @@ else
   "$engine" run --rm -v "$host_root:/work" -w /work "$image" /bin/sh /work/container-build.sh
 fi
 
-deb="$out/mod-host-pistomp_0.10.6-10+cvfix2_arm64.deb"
+deb="$out/mod-host-pistomp_0.10.6-10+cvfix3_arm64.deb"
 bundle="$out/modhost-installer.lv2.tar.gz"
 for path in "$deb" "$bundle"; do
   if [ ! -f "$path" ]; then
@@ -82,7 +82,7 @@ expected="$(printf '%s\n' \
   modhost-installer.lv2/ \
   modhost-installer.lv2/install.sh \
   modhost-installer.lv2/manifest.ttl \
-  modhost-installer.lv2/mod-host-pistomp_0.10.6-10+cvfix2_arm64.deb \
+  modhost-installer.lv2/mod-host-pistomp_0.10.6-10+cvfix3_arm64.deb \
   modhost-installer.lv2/modhost-installer.so \
   modhost-installer.lv2/modhost-installer.ttl)"
 if [ "$listing" != "$expected" ]; then
