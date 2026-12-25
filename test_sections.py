@@ -111,6 +111,34 @@ GREEN_DAY_GRID = {
     "beats": GREEN_DAY_BEATS,
 }
 
+GREEN_DAY_TABLE_71 = (
+    "Section\tBars\n"
+    "Intro\t7\n"
+    "Verse\t16\n"
+    "Pre-Chorus\t4\n"
+    "Chorus\t4\n"
+    "Verse 2\t16\n"
+    "Pre-Chorus 2\t4\n"
+    "Chorus 2\t4\n"
+    "Solo\t4\n"
+    "Pre-Chorus 3\t4\n"
+    "Outro-Chorus\t8\n"
+)
+
+# Recorded Green Day job 202218bbdeda: 324 beats ending at 170.505 s. Its
+# detected grid doubled to 2/4 bars and 8th-note beats in the outro, giving
+# 113 bar starts; the corrected grid keeps 4/4 until the beat density doubles
+# at beat 245 and then uses 8-beat bars, giving the Sheet's 71 measures.
+GREEN_DAY_324_BEATS = [round(170.505 * i / 323.0, 6) for i in range(324)]
+GREEN_DAY_FIXED_GRID = {
+    "duration": 179.769,
+    "bars": [
+        {"beat": 3, "beats_per_bar": 4},
+        {"beat": 245, "beats_per_bar": 8},
+    ],
+    "beats": GREEN_DAY_324_BEATS,
+}
+
 
 def _col_letters(index):
     out = ""
@@ -457,21 +485,29 @@ class BarGridTests(unittest.TestCase):
         grid = gp._bar_grid(LENNY_RECORDED_GRID, 215.354)
         self.assertEqual(grid["grid_bars"], 125)
 
+    def test_green_day_fixed_grid_gives_71_bar_starts(self):
+        grid = gp._bar_grid(GREEN_DAY_FIXED_GRID, 179.769)
+        self.assertEqual(grid["grid_bars"], 71)
+        self.assertEqual(grid["full_bars"], 70)
+        self.assertEqual(grid["partial_beats"], 7)
+        self.assertEqual(grid["partial_meter"], 8)
+        self.assertEqual(grid["pickup_beats"], 3)
+
 
 class SectionDryRunTests(unittest.TestCase):
-    def _run(self, beats_doc, dry=True):
+    def _run(self, beats_doc, dry=True, song=LENNY_SONG, table=LENNY_TABLE_114):
         self.tmp = tempfile.TemporaryDirectory(prefix="sections-dry-")
         self.addCleanup(self.tmp.cleanup)
-        song_dir = os.path.join(self.tmp.name, "Songs", LENNY_SONG)
+        song_dir = os.path.join(self.tmp.name, "Songs", song)
         os.makedirs(song_dir)
         with open(os.path.join(song_dir, "sections.txt"), "w", encoding="utf-8") as fh:
-            fh.write(LENNY_TABLE_114)
+            fh.write(table)
         with open(os.path.join(song_dir, "practice.json"), "w", encoding="utf-8") as fh:
             json.dump({"job_id": "job-sheet-1"}, fh)
         stub = _StemDeckStub(beats_doc=beats_doc)
         self.addCleanup(stub.close)
         args = argparse.Namespace(
-            song=LENNY_SONG, songs_dir=os.path.join(self.tmp.name, "Songs"),
+            song=song, songs_dir=os.path.join(self.tmp.name, "Songs"),
             table="sections.txt", job=None, stemdeck=stub.base, dry_run=dry,
             from_sheet=False, from_stemdeck=False,
         )
@@ -496,6 +532,21 @@ class SectionDryRunTests(unittest.TestCase):
         self.assertIn("does not reconcile", str(ctx.exception))
         self.assertIn("No PATCH sent", str(ctx.exception))
         self.assertEqual(stub.patches, [])
+
+    def test_green_day_fixed_grid_maps_71_measure_table_without_patch(self):
+        args, stub, _song_dir = self._run(
+            GREEN_DAY_FIXED_GRID, song=GREEN_DAY_SONG, table=GREEN_DAY_TABLE_71)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gp.cmd_sections(args)
+        self.assertEqual(stub.patches, [])
+        text = out.getvalue()
+        self.assertIn("10 sections, 71 measures", text)
+        self.assertIn("matched: table counts the final partial bar as bar 71", text)
+        expected_bar_8 = GREEN_DAY_324_BEATS[3 + 7 * 4]
+        self.assertIn("after 7 measures -> bar 8 at %.3f s" % round(expected_bar_8, 3), text)
+        expected_bar_48 = GREEN_DAY_324_BEATS[3 + 47 * 4]
+        self.assertIn("after 47 measures -> bar 48 at %.3f s" % round(expected_bar_48, 3), text)
 
 
 class SheetsClientTests(unittest.TestCase):
