@@ -1,6 +1,8 @@
 @prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix pprops: <http://lv2plug.in/ns/ext/port-props#> .
 @prefix doap: <http://usefulinc.com/ns/doap#> .
 @prefix mod:  <http://moddevices.com/ns/mod#> .
+@prefix modgui: <http://moddevices.com/ns/modgui#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix units: <http://lv2plug.in/ns/extensions/units#> .
 
@@ -8,19 +10,25 @@
 	a lv2:Plugin, mod:ControlVoltagePlugin ;
 	doap:name "Stem Cycler" ;
 	lv2:minorVersion 1 ;
-	lv2:microVersion 0 ;
+	lv2:microVersion 2 ;
 
 	rdfs:comment """
 Cycle the four backing players through the eight stem mix states. One
 footswitch edge on Next advances one state through 000, 111, 110, 101, 100,
 011, 010, 001 and back to 000, with bits read bass, drums, vocals. Values of
 Next at or below 0.25 are low, at or above 0.75 high, and between are neutral;
-neutral clears the edge without advancing. A change of Tag resets the state to
-000 and ignores a Next edge in the same process block. Run, Seek and the stem
-gates are control voltage outputs: state 000 parks the players with Run 0 V,
-Seek 10 V and all gates 10 V; playing states hold Run 10 V and Seek 0 V and
-set each gate to 10 V when its stem is on and 0 V when off, ramping gate
-changes over about 15 ms.
+neutral clears the edge without advancing. Flip Bass, Flip Drums and Flip
+Vocals are trigger ports resting at 0.5: a value at or above 0.75 or at or
+below 0.25 toggles that stem's bit in the current state once, whether the
+value rose or fell, and 0.5 itself never toggles. A host that resets trigger
+ports to their default after each block thus toggles on an On pulse and on an
+Off pulse alike; all eight states are valid mixes. State reports the current
+state index 0 to 7. A change of Tag resets the state to 000 and ignores Next
+or Flip edges in the same process block. Run, Seek and the stem gates are
+control voltage outputs: state 000 parks the players with Run 0 V, Seek 10 V
+and all gates 10 V; playing states hold Run 10 V and Seek 0 V and set each
+gate to 10 V when its stem is on and 0 V when off, ramping gate changes over
+about 15 ms.
 """ ;
 
 	lv2:port
@@ -92,5 +100,55 @@ changes over about 15 ms.
 		lv2:minimum 0.0 ;
 		lv2:maximum 10.0 ;
 		units:unit mod:volts ;
-	]
-.
+	],
+	[
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 7 ;
+		lv2:symbol "flip_bass" ;
+		lv2:name "Flip Bass" ;
+		lv2:default 0.5 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 1.0 ;
+		lv2:portProperty pprops:trigger, lv2:toggled ;
+	],
+	[
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 8 ;
+		lv2:symbol "flip_drums" ;
+		lv2:name "Flip Drums" ;
+		lv2:default 0.5 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 1.0 ;
+		lv2:portProperty pprops:trigger, lv2:toggled ;
+	],
+	[
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 9 ;
+		lv2:symbol "flip_vocals" ;
+		lv2:name "Flip Vocals" ;
+		lv2:default 0.5 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 1.0 ;
+		lv2:portProperty pprops:trigger, lv2:toggled ;
+	],
+	[
+		a lv2:OutputPort, lv2:ControlPort ;
+		lv2:index 10 ;
+		lv2:symbol "state" ;
+		lv2:name "State" ;
+		lv2:default 0 ;
+		lv2:minimum 0 ;
+		lv2:maximum 7 ;
+		lv2:portProperty lv2:integer ;
+	] ;
+
+	modgui:gui [
+		modgui:resourcesDirectory <modgui> ;
+		modgui:iconTemplate <modgui/icon.html> ;
+		modgui:settingsTemplate <modgui/settings.html> ;
+		modgui:javascript <modgui/javascript.js> ;
+		modgui:stylesheet <modgui/stylesheet.css> ;
+		modgui:monitoredOutputs [
+			lv2:symbol "state" ;
+		] ;
+	] .

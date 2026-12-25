@@ -1,0 +1,216 @@
+.stem-cycler {
+    box-sizing: border-box;
+    position: relative;
+    width: 236px;
+    padding: 10px;
+    border: 1px solid #3c3c48;
+    border-radius: 12px;
+    background: linear-gradient(180deg, #27272e 0%, #19191e 100%);
+    color: #f2f2f5;
+    font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    line-height: 1.2;
+    text-align: left;
+    user-select: none;
+}
+
+.stem-cycler *,
+.stem-cycler *::before,
+.stem-cycler *::after {
+    box-sizing: border-box;
+}
+
+.stem-cycler .mod-drag-handle {
+    z-index: 20;
+}
+
+.stem-cycler-head {
+    position: relative;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    height: 18px;
+    margin-bottom: 6px;
+}
+
+.stem-cycler-title {
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    text-transform: uppercase;
+    color: #f5f5f8;
+}
+
+.stem-cycler-power {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    z-index: 30;
+}
+
+.stem-cycler-light {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #777782;
+    border: 1px solid #111116;
+}
+
+.stem-cycler-light.on {
+    background: #7df59a;
+    box-shadow: 0 0 5px rgba(125, 245, 154, 0.8);
+}
+
+.stem-cycler-light.off {
+    background: #55555f;
+    box-shadow: none;
+}
+
+.stem-cycler-bypass {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    border: 1px solid #5a5a67;
+    background: #2c2c34;
+    cursor: pointer;
+}
+
+.stem-cycler-bypass:hover {
+    border-color: #b9a2ff;
+}
+
+.stem-cycler-bypass.on {
+    background: #46386f;
+    border-color: #b9a2ff;
+}
+
+.stem-cycler-badge {
+    position: relative;
+    z-index: 30;
+    display: block;
+    margin-bottom: 6px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: #15151a;
+    border: 1px solid #34343f;
+    color: #dddde6;
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: center;
+}
+
+.stem-cycler-stems {
+    position: relative;
+    z-index: 30;
+    display: flex;
+    gap: 5px;
+    margin-bottom: 8px;
+}
+
+.stem-cycler-stem {
+    flex: 1 1 0;
+    padding: 3px 0;
+    border-radius: 5px;
+    border: 1px solid #353540;
+    background: #1d1d23;
+    color: #858592;
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-align: center;
+    text-transform: uppercase;
+}
+
+.stem-cycler-stem.is-on {
+    background: #332a52;
+    border-color: #9f86f0;
+    color: #f4f0ff;
+}
+
+.stem-cycler-grid {
+    position: relative;
+    z-index: 30;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px;
+}
+
+.stem-cycler .stem-cycler-mix {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    width: 100%;
+    min-width: 0;
+    height: 36px;
+    margin: 0;
+    padding: 0 5px;
+    border: 1px solid #3a3a46;
+    border-radius: 6px;
+    background: #222229;
+    color: #d8d8e2;
+    font-family: inherit;
+    text-align: left;
+    cursor: pointer;
+    box-shadow: none;
+    text-shadow: none;
+    -webkit-appearance: none;
+    appearance: none;
+}
+
+.stem-cycler .stem-cycler-mix:hover {
+    border-color: #7d6bb5;
+    background: #292933;
+}
+
+.stem-cycler .stem-cycler-mix:focus {
+    outline: 1px solid #b9a2ff;
+    outline-offset: 1px;
+}
+
+.stem-cycler .stem-cycler-mix.is-active {
+    border-color: #b9a2ff;
+    background: #3b2f63;
+    color: #ffffff;
+    box-shadow: inset 0 0 0 1px rgba(185, 162, 255, 0.35);
+}
+
+.stem-cycler-bits {
+    flex: 0 0 auto;
+    font-family: ui-monospace, Consolas, "Courier New", monospace;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    color: #f0eefc;
+}
+
+.stem-cycler-label {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 9px;
+    line-height: 1.15;
+    color: #b9b9c7;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.stem-cycler .stem-cycler-mix.is-active .stem-cycler-label {
+    color: #f3efff;
+}
+
+.stem-cycler-foot {
+    position: relative;
+    z-index: 30;
+    margin-top: 8px;
+    color: #9a9aa8;
+    font-size: 8px;
+    line-height: 1.35;
+    text-align: center;
+}
+
+.stem-cycler-settings {
+    margin: 0;
+}

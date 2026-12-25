@@ -2,9 +2,9 @@
 # Runs inside the Containerfile image with the mod-host-cv-fix folder at /work.
 set -eu
 
-mod_host_version="0.10.6-cvfix2"
+mod_host_version="0.10.6-cvfix3"
 base_version="0.10.6-10"
-package_version="0.10.6-10+cvfix2"
+package_version="0.10.6-10+cvfix3"
 deb_name="mod-host-pistomp_${package_version}_arm64.deb"
 stock_deb="mod-host-pistomp_${base_version}_arm64.deb"
 hylia_deb="hylia_1.0-2_arm64.deb"
@@ -91,9 +91,10 @@ Description: MOD Host — LV2 plugin host for JACK (pi-Stomp fork)
  for proper MIDI effect drain on pedalboard changes.
  Local pi-Stomp rebuild: mod-host-cv-fix.patch handles effect_ CV source
  ports before jack_get_property in effects_cv_map so plugin CV mapping no
- longer segfaults mod-host; mod-host-cpu-monitor.patch adds the
- monitor_cpu_load command and per-instance cpu_monitor feedback for MOD-UI's
- CPU monitor endpoint.
+ longer segfaults mod-host and marks a CV-mapped port's CV source pending
+ on external param_set/bypass so the CV loop reasserts the CV source once
+ those writes settle; mod-host-cpu-monitor.patch adds the monitor_cpu_load command and
+ per-instance cpu_monitor feedback for MOD-UI's CPU monitor endpoint.
 Pistomp-Inputs: b388d0034c761406
 Pistomp-Source-Commit: b56c25ee2c637906facf841c8225bc1b91b61025
 Pistomp-Upstream-Commit: 45abf7a031019b8fb164fc46530e2b871df40cea
@@ -105,6 +106,9 @@ zcat "$changelog_doc" > /tmp/changelog.old
     printf 'mod-host-pistomp (%s) unstable; urgency=medium\n\n' "$package_version"
     printf '  * Local pi-Stomp rebuild with mod-host-cv-fix.patch: handle effect_ CV\n'
     printf '    source ports in effects_cv_map before the JACK metadata lookup.\n'
+    printf '  * Sync cached CV values in mod-host-cv-fix.patch when an external\n'
+    printf '    param_set or bypass writes a CV-mapped port, so the CV loop\n'
+    printf '    reasserts the cycler outputs together after those writes settle.\n'
     printf '  * Add mod-host-cpu-monitor.patch: monitor_cpu_load command and per-plugin\n'
     printf '    cpu_monitor feedback for MOD-UI CPU load monitoring.\n\n'
     printf ' -- pistomp <pistomp@example.com>  %s\n\n' "$(date -R)"

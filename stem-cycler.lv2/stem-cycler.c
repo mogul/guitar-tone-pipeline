@@ -1,12 +1,19 @@
 /*
  * Stem Cycler LV2 control plugin.
  *
- * One footswitch edge advances one state through 000, 111, 110, 101, 100,
- * 011, 010, 001 and back to 000. Bits are bass (MSB), drums and vocals (LSB).
- * State 0 holds run 0 V, seek 10 V and all three gates 10 V. Playing states
- * hold run 10 V, seek 0 V and set each gate to 10 V when its stem bit is on,
- * 0 V otherwise. Gate changes ramp over about 15 ms; run, seek and the state
- * 0 gate reset change at once.
+ * One footswitch edge on next advances one state through 000, 111, 110, 101,
+ * 100, 011, 010, 001 and back to 000. Bits are bass (MSB), drums and vocals
+ * (LSB). Flip Bass, Flip Drums and Flip Vocals toggle that stem's bit in the
+ * current state on any change between low and high: a value at or above 0.75
+ * or at or below 0.25 toggles the bit once, whether the control rose or fell,
+ * and the 0.5 default (neutral) never toggles. A host such as mod-host resets
+ * a trigger port to its default after one block, so a pulse of either level
+ * toggles once and the reset clears the edge; a host that holds the port
+ * toggles on each change instead. The state output reports the current state
+ * index 0 to 7. State 0 holds run 0 V, seek 10 V and all three gates 10 V.
+ * Playing states hold run 10 V, seek 0 V and set each gate to 10 V when its
+ * stem bit is on, 0 V otherwise. Gate changes ramp over about 15 ms; run,
+ * seek and the state 0 gate reset change at once.
  */
 #include <stdint.h>
 #include <stdlib.h>
@@ -22,7 +29,11 @@ enum {
     PORT_SEEK = 3,
     PORT_GATE_BASS = 4,
     PORT_GATE_DRUMS = 5,
-    PORT_GATE_VOCALS = 6
+    PORT_GATE_VOCALS = 6,
+    PORT_FLIP_BASS = 7,
+    PORT_FLIP_DRUMS = 8,
+    PORT_FLIP_VOCALS = 9,
+    PORT_STATE = 10
 };
 
 #define STATE_COUNT 8
@@ -30,6 +41,8 @@ enum {
 #define CV_HIGH 10.0f
 #define RAMP_SECONDS 0.015
 #define FALLBACK_RATE 48000.0
+/* The flips rest at their TTL default 0.5, which classifies as neutral. */
+#define FLIP_NEUTRAL 0.5f
 
 enum {
     EDGE_NEUTRAL = 0,
@@ -47,10 +60,13 @@ typedef struct {
     float *run;
     float *seek;
     float *gate[GATE_COUNT];
+    float *flip[GATE_COUNT];
+    float *state_out;
     uint32_t ramp_samples;
     int state;
     int last_tag;
     int edge;
+    int flip_edge[GATE_COUNT];
     float gate_value[GATE_COUNT];
     float gate_target[GATE_COUNT];
     float gate_step[GATE_COUNT];
@@ -87,7 +103,7 @@ set_state(StemCycler *self, int state)
 }
 
 static int
-classify_next(float value)
+classify_edge(float value)
 {
     if (value <= 0.25f) {
         return EDGE_LOW;
@@ -96,6 +112,18 @@ classify_next(float value)
         return EDGE_HIGH;
     }
     return EDGE_NEUTRAL;
+}
+
+static int
+state_from_bits(int bits)
+{
+    return bits == 0 ? 0 : STATE_COUNT - bits;
+}
+
+static void
+toggle_bit(StemCycler *self, int mask)
+{
+    set_state(self, state_from_bits(STATE_BITS[self->state] ^ mask));
 }
 
 static LV2_Handle
@@ -132,6 +160,7 @@ instantiate(const LV2_Descriptor *descriptor,
     for (i = 0; i < GATE_COUNT; i++) {
         self->gate_value[i] = CV_HIGH;
         self->gate_target[i] = CV_HIGH;
+        self->flip_edge[i] = EDGE_NEUTRAL;
     }
     return (LV2_Handle)self;
 }
@@ -163,6 +192,18 @@ connect_port(LV2_Handle instance, uint32_t port, void *data)
     case PORT_GATE_VOCALS:
         self->gate[2] = (float *)data;
         break;
+    case PORT_FLIP_BASS:
+        self->flip[0] = (float *)data;
+        break;
+    case PORT_FLIP_DRUMS:
+        self->flip[1] = (float *)data;
+        break;
+    case PORT_FLIP_VOCALS:
+        self->flip[2] = (float *)data;
+        break;
+    case PORT_STATE:
+        self->state_out = (float *)data;
+        break;
     default:
         break;
     }
@@ -183,6 +224,8 @@ run(LV2_Handle instance, uint32_t n_samples)
     int tag;
     int tag_changed;
     int edge;
+    float flip_value;
+    int flip;
     float run_level;
     float seek_level;
     uint32_t i;
@@ -207,7 +250,7 @@ run(LV2_Handle instance, uint32_t n_samples)
         set_state(self, 0);
     }
 
-    edge = classify_next(next_value);
+    edge = classify_edge(next_value);
     if (edge == EDGE_NEUTRAL) {
         self->edge = EDGE_NEUTRAL;
     } else if (self->edge != edge) {
@@ -217,6 +260,28 @@ run(LV2_Handle instance, uint32_t n_samples)
         if (!tag_changed) {
             set_state(self, (self->state + 1) % STATE_COUNT);
         }
+    }
+
+    /* Both On and Off toggle: a flip acts on any change between low and high,
+     * and neutral only clears the edge. mod-host resets a trigger port to its
+     * 0.5 default after the block that carries it, so one pulse of either
+     * level flips the stem once and the reset prepares the next pulse. */
+    for (g = 0; g < GATE_COUNT; g++) {
+        flip_value = self->flip[g] != NULL ? *self->flip[g] : FLIP_NEUTRAL;
+        flip = classify_edge(flip_value);
+        if (flip == EDGE_NEUTRAL) {
+            self->flip_edge[g] = EDGE_NEUTRAL;
+        } else if (flip != self->flip_edge[g]) {
+            self->flip_edge[g] = flip;
+            /* As with next, the tag reset records the edge without acting. */
+            if (!tag_changed) {
+                toggle_bit(self, GATE_MASKS[g]);
+            }
+        }
+    }
+
+    if (self->state_out != NULL) {
+        *self->state_out = (float)self->state;
     }
 
     run_level = self->state == 0 ? 0.0f : CV_HIGH;

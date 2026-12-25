@@ -13,6 +13,7 @@
 #define RATE 48000.0
 #define BLOCK 1024
 #define TOL 1e-4f
+#define FLIP_NEUTRAL 0.5f
 
 extern const LV2_Descriptor *lv2_descriptor(uint32_t index);
 
@@ -21,6 +22,11 @@ typedef struct {
     LV2_Handle handle;
     float next_value;
     float tag_value;
+    float flip_bass;
+    float flip_drums;
+    float flip_vocals;
+    float state;
+    int reset_triggers;
     float run[BLOCK];
     float seek[BLOCK];
     float gate_bass[BLOCK];
@@ -70,6 +76,10 @@ rig_init(Rig *rig, double rate)
     }
     rig->next_value = 0.5f;
     rig->tag_value = 0.0f;
+    rig->flip_bass = FLIP_NEUTRAL;
+    rig->flip_drums = FLIP_NEUTRAL;
+    rig->flip_vocals = FLIP_NEUTRAL;
+    rig->reset_triggers = 1;
     rig->desc->connect_port(rig->handle, 0, &rig->next_value);
     rig->desc->connect_port(rig->handle, 1, &rig->tag_value);
     rig->desc->connect_port(rig->handle, 2, rig->run);
@@ -77,6 +87,10 @@ rig_init(Rig *rig, double rate)
     rig->desc->connect_port(rig->handle, 4, rig->gate_bass);
     rig->desc->connect_port(rig->handle, 5, rig->gate_drums);
     rig->desc->connect_port(rig->handle, 6, rig->gate_vocals);
+    rig->desc->connect_port(rig->handle, 7, &rig->flip_bass);
+    rig->desc->connect_port(rig->handle, 8, &rig->flip_drums);
+    rig->desc->connect_port(rig->handle, 9, &rig->flip_vocals);
+    rig->desc->connect_port(rig->handle, 10, &rig->state);
     rig->desc->activate(rig->handle);
     return 1;
 }
@@ -85,6 +99,19 @@ static void
 rig_run(Rig *rig, uint32_t n_samples)
 {
     rig->desc->run(rig->handle, n_samples);
+    /* mod-host resets a pprops:trigger port to its 0.5 default after each
+     * processed block. */
+    if (rig->reset_triggers) {
+        if (rig->flip_bass != FLIP_NEUTRAL) {
+            rig->flip_bass = FLIP_NEUTRAL;
+        }
+        if (rig->flip_drums != FLIP_NEUTRAL) {
+            rig->flip_drums = FLIP_NEUTRAL;
+        }
+        if (rig->flip_vocals != FLIP_NEUTRAL) {
+            rig->flip_vocals = FLIP_NEUTRAL;
+        }
+    }
 }
 
 static void
@@ -129,6 +156,49 @@ check_state(const Rig *rig, uint32_t index, int bits, const char *what)
 }
 
 static void
+check_state_index(const Rig *rig, int state, const char *what)
+{
+    char message[160];
+
+    snprintf(message, sizeof(message), "%s state output", what);
+    check_near(rig->state, (float)state, message);
+}
+
+static void
+set_flip(Rig *rig, int stem, float value)
+{
+    if (stem == 0) {
+        rig->flip_bass = value;
+    } else if (stem == 1) {
+        rig->flip_drums = value;
+    } else {
+        rig->flip_vocals = value;
+    }
+}
+
+/* One trigger pulse as mod-host delivers it: the level is seen for one block
+ * and the host returns the port to its 0.5 default for the next block. */
+static void
+flip_level(Rig *rig, int stem, float level)
+{
+    set_flip(rig, stem, level);
+    rig_run(rig, BLOCK);
+    rig_run(rig, BLOCK);
+}
+
+static void
+flip_high(Rig *rig, int stem)
+{
+    flip_level(rig, stem, 1.0f);
+}
+
+static void
+flip_low(Rig *rig, int stem)
+{
+    flip_level(rig, stem, 0.0f);
+}
+
+static void
 edge_and_settle(Rig *rig, float level)
 {
     rig->next_value = level;
@@ -152,14 +222,17 @@ test_cycle_order(void)
     printf("cycle-order: default neutral state\n");
     rig_run(&rig, BLOCK);
     check_state(&rig, 0, 0, "initial 000");
+    check_state_index(&rig, 0, "initial 000");
     check_state(&rig, BLOCK - 1, 0, "initial 000 steady");
 
     for (step = 0; step < 8; step++) {
         int bits = expected_bits[step];
         const char *name = names[step];
+        int expected_state = (step + 1) % 8;
 
         rig.next_value = 1.0f;
         rig_run(&rig, BLOCK);
+        check_state_index(&rig, expected_state, "edge state readback");
         check_run_seek(&rig, 0, bits, "edge first sample");
         if (bits == 0) {
             check_gates(&rig, 0, 0, "state 000 gate reset at first sample");
@@ -180,8 +253,170 @@ test_cycle_order(void)
 
     rig.next_value = 1.0f;
     rig_run(&rig, BLOCK);
+    check_state_index(&rig, 1, "edge after 000 state readback");
     check_run_seek(&rig, 0, 7, "edge after 000 continues to 111");
     check_state(&rig, BLOCK - 1, 7, "edge after 000 continues to 111 steady");
+    rig_free(&rig);
+}
+
+static void
+test_flip_mixes_and_state(void)
+{
+    Rig rig;
+
+    if (!rig_init(&rig, RATE)) {
+        return;
+    }
+
+    printf("flips: high and low pulses each toggle, reaching all eight mixes\n");
+    rig_run(&rig, BLOCK);
+    check_state_index(&rig, 0, "initial 000");
+
+    /* The LCD Parameters menu commits On (1.0) and Off (0.0); both toggle. */
+    flip_low(&rig, 0);
+    check_state(&rig, BLOCK - 1, 4, "flip_bass off pulse 000 -> 100");
+    check_state_index(&rig, 4, "flip_bass off pulse state readback");
+    flip_high(&rig, 0);
+    check_state(&rig, BLOCK - 1, 0, "flip_bass on pulse 100 -> 000");
+    check_state_index(&rig, 0, "flip_bass on pulse state readback");
+    flip_low(&rig, 0);
+    check_state(&rig, BLOCK - 1, 4, "flip_bass second off pulse 000 -> 100");
+    flip_low(&rig, 0);
+    check_state(&rig, BLOCK - 1, 0, "flip_bass repeated off pulse 100 -> 000");
+    flip_high(&rig, 0);
+    check_state(&rig, BLOCK - 1, 4, "flip_bass on pulse 000 -> 100");
+    flip_high(&rig, 0);
+    check_state(&rig, BLOCK - 1, 0, "flip_bass repeated on pulse 100 -> 000");
+
+    printf("flips: neutral 0.5 holds the mix, ramp starts on the toggle block\n");
+    set_flip(&rig, 0, 1.0f);
+    rig_run(&rig, BLOCK);
+    check_state_index(&rig, 4, "flip_bass from 000 reads 4");
+    check_near(rig.gate_drums[0], 10.0f - 10.0f / 720.0f,
+               "flip_bass 000 to 100 starts drums gate ramp at 48 kHz");
+    check_near(rig.gate_bass[0], 10.0f, "flip_bass 000 to 100 keeps bass gate at 10 V");
+    rig_run(&rig, BLOCK);
+    rig_run(&rig, BLOCK);
+    check_state(&rig, BLOCK - 1, 4, "neutral blocks keep 100");
+    check_state_index(&rig, 4, "neutral blocks keep state 4");
+
+    flip_high(&rig, 1);
+    check_state(&rig, BLOCK - 1, 6, "flip_drums 100 -> 110");
+    check_state_index(&rig, 2, "flip_drums 110 state readback");
+
+    flip_low(&rig, 1);
+    check_state(&rig, BLOCK - 1, 4, "flip_drums off pulse 110 -> 100");
+    check_state_index(&rig, 4, "flip_drums back 100 state readback");
+
+    flip_high(&rig, 2);
+    check_state(&rig, BLOCK - 1, 5, "flip_vocals 100 -> 101");
+    check_state_index(&rig, 3, "flip_vocals 101 state readback");
+
+    flip_low(&rig, 1);
+    check_state(&rig, BLOCK - 1, 7, "flip_drums 101 -> 111");
+    check_state_index(&rig, 1, "flip_drums 111 state readback");
+
+    flip_high(&rig, 0);
+    check_state(&rig, BLOCK - 1, 3, "flip_bass 111 -> 011");
+    check_state_index(&rig, 5, "flip_bass 011 state readback");
+
+    flip_low(&rig, 2);
+    check_state(&rig, BLOCK - 1, 2, "flip_vocals 011 -> 010");
+    check_state_index(&rig, 6, "flip_vocals 010 state readback");
+
+    flip_high(&rig, 1);
+    check_state_index(&rig, 0, "flip_drums 010 -> 000 state readback");
+    check_state(&rig, 0, 0, "flip_drums 010 -> 000 parks gates at first sample");
+    check_state(&rig, BLOCK - 1, 0, "flip_drums reaches 000");
+
+    flip_low(&rig, 2);
+    check_state(&rig, BLOCK - 1, 1, "flip_vocals 000 -> 001");
+    check_state_index(&rig, 7, "flip_vocals 001 state readback");
+
+    flip_high(&rig, 0);
+    check_state(&rig, BLOCK - 1, 5, "flip_bass 001 -> 101");
+    check_state_index(&rig, 3, "flip_bass 101 state readback");
+
+    flip_low(&rig, 1);
+    check_state(&rig, BLOCK - 1, 7, "flip_drums 101 -> 111 (101 + flip_drums = 111)");
+    check_state_index(&rig, 1, "flip_drums 111 state readback");
+
+    printf("flips: a held high at a host without trigger reset does not repeat\n");
+    if (!rig_init(&rig, RATE)) {
+        return;
+    }
+    rig.reset_triggers = 0;
+    rig.flip_bass = 1.0f;
+    rig_run(&rig, BLOCK);
+    check_state_index(&rig, 4, "held flip first block reads 4");
+    check_state(&rig, BLOCK - 1, 4, "held flip first block reaches 100");
+    rig_run(&rig, BLOCK);
+    check_state_index(&rig, 4, "held flip second block stays 4");
+    check_state(&rig, BLOCK - 1, 4, "held flip second block stays 100");
+    rig.flip_bass = 0.0f;
+    rig_run(&rig, BLOCK);
+    check_state_index(&rig, 0, "falling to low toggles once to 000");
+    check_state(&rig, 0, 0, "falling to low to 000 parks at first sample");
+    rig_run(&rig, BLOCK);
+    check_state_index(&rig, 0, "held low stays 000");
+    rig.flip_bass = FLIP_NEUTRAL;
+    rig_run(&rig, BLOCK);
+    check_state_index(&rig, 0, "neutral after low stays 000");
+    rig.flip_bass = 1.0f;
+    rig_run(&rig, BLOCK);
+    check_state_index(&rig, 4, "second rising edge toggles to 100");
+    check_run_seek(&rig, 0, 4, "second rising edge to 100 switches run and seek at first sample");
+    check_state(&rig, BLOCK - 1, 4, "second rising edge to 100 ramps gates over 15 ms");
+    rig_free(&rig);
+}
+
+static void
+test_flip_tag_precedence(void)
+{
+    Rig rig;
+
+    if (!rig_init(&rig, RATE)) {
+        return;
+    }
+
+    flip_high(&rig, 0);
+    flip_high(&rig, 2);
+    check_state_index(&rig, 3, "setup reaches 101");
+
+    printf("flips: tag change ignores same-block high and low flips\n");
+    rig.tag_value = 9.0f;
+    set_flip(&rig, 0, 1.0f);
+    set_flip(&rig, 1, 1.0f);
+    rig_run(&rig, BLOCK);
+    check_state_index(&rig, 0, "tag reset with high flips reads 0");
+    check_state(&rig, BLOCK - 1, 0, "tag reset ignores same-block high flips");
+
+    rig_run(&rig, BLOCK);
+    check_state_index(&rig, 0, "neutral after tag reset stays 0");
+
+    rig.tag_value = 10.0f;
+    set_flip(&rig, 2, 0.0f);
+    rig_run(&rig, BLOCK);
+    check_state_index(&rig, 0, "tag reset with a low flip reads 0");
+    check_state(&rig, BLOCK - 1, 0, "tag reset ignores same-block low flip");
+
+    flip_high(&rig, 1);
+    check_state_index(&rig, 6, "flip after tag reset reaches 010");
+    check_state(&rig, BLOCK - 1, 2, "flip after tag reset maps 010 gates");
+
+    printf("flips: tag change resets a playing state reached by flips\n");
+    flip_low(&rig, 1);
+    check_state_index(&rig, 0, "flip_drums returns 010 to 000");
+    flip_high(&rig, 2);
+    check_state_index(&rig, 7, "setup reaches 001");
+    rig.tag_value = 11.0f;
+    set_flip(&rig, 2, 1.0f);
+    rig_run(&rig, BLOCK);
+    check_state_index(&rig, 0, "tag reset from 001 reads 0");
+    check_state(&rig, 0, 0, "tag reset from 001 parks at first sample");
+    check_state(&rig, BLOCK - 1, 0, "tag reset from 001 stays 000");
+    rig_run(&rig, BLOCK);
+    check_state_index(&rig, 0, "neutral after tag reset stays 0");
     rig_free(&rig);
 }
 
@@ -451,6 +686,8 @@ main(void)
     test_neutral_and_edges();
     test_tag_reset();
     test_cv_levels_and_ramp();
+    test_flip_mixes_and_state();
+    test_flip_tag_precedence();
 
     printf("test_stem_cycler: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

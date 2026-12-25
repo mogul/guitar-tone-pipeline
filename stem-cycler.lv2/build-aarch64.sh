@@ -50,6 +50,11 @@ listing="$(tar -tzf "$archive" | sort)"
 expected="$(printf '%s\n' \
   stem-cycler.lv2/ \
   stem-cycler.lv2/manifest.ttl \
+  stem-cycler.lv2/modgui/ \
+  stem-cycler.lv2/modgui/icon.html \
+  stem-cycler.lv2/modgui/javascript.js \
+  stem-cycler.lv2/modgui/settings.html \
+  stem-cycler.lv2/modgui/stylesheet.css \
   stem-cycler.lv2/stem-cycler.so \
   stem-cycler.lv2/stem-cycler.ttl)"
 if [ "$listing" != "$expected" ]; then

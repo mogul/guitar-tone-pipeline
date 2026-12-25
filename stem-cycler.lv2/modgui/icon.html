@@ -1,0 +1,34 @@
+<div class="stem-cycler" data-stem-cycler>
+  <div mod-role="drag-handle" class="mod-drag-handle"></div>
+  <div class="stem-cycler-head">
+    <span class="stem-cycler-title">{{effect.name}}</span>
+    <div class="stem-cycler-power">
+      <div class="stem-cycler-light on" mod-role="bypass-light"></div>
+      <div class="stem-cycler-bypass" mod-role="bypass" title="Bypass"></div>
+    </div>
+  </div>
+  <div class="stem-cycler-badge" data-role="state-badge">state 0 · 000 · all off</div>
+  <div class="stem-cycler-stems" aria-label="Active stems">
+    <span class="stem-cycler-stem" data-mask="4">Bass</span>
+    <span class="stem-cycler-stem" data-mask="2">Drums</span>
+    <span class="stem-cycler-stem" data-mask="1">Vocals</span>
+  </div>
+  <div class="stem-cycler-grid" role="group" aria-label="Stem mixes">
+    <button type="button" class="stem-cycler-mix is-active" data-mix="0" aria-pressed="true"><span class="stem-cycler-bits">000</span><span class="stem-cycler-label">all off</span></button>
+    <button type="button" class="stem-cycler-mix" data-mix="1" aria-pressed="false"><span class="stem-cycler-bits">111</span><span class="stem-cycler-label">all stems</span></button>
+    <button type="button" class="stem-cycler-mix" data-mix="2" aria-pressed="false"><span class="stem-cycler-bits">110</span><span class="stem-cycler-label">bass + drums</span></button>
+    <button type="button" class="stem-cycler-mix" data-mix="3" aria-pressed="false"><span class="stem-cycler-bits">101</span><span class="stem-cycler-label">bass + vocals</span></button>
+    <button type="button" class="stem-cycler-mix" data-mix="4" aria-pressed="false"><span class="stem-cycler-bits">100</span><span class="stem-cycler-label">bass</span></button>
+    <button type="button" class="stem-cycler-mix" data-mix="5" aria-pressed="false"><span class="stem-cycler-bits">011</span><span class="stem-cycler-label">drums + vocals</span></button>
+    <button type="button" class="stem-cycler-mix" data-mix="6" aria-pressed="false"><span class="stem-cycler-bits">010</span><span class="stem-cycler-label">drums</span></button>
+    <button type="button" class="stem-cycler-mix" data-mix="7" aria-pressed="false"><span class="stem-cycler-bits">001</span><span class="stem-cycler-label">vocals</span></button>
+  </div>
+  <div class="stem-cycler-foot">Tap B cycles mixes · Snapshots menu picks sections</div>
+  <div class="mod-pedal-output">
+    {{#effect.ports.cv.output}}
+    <div class="mod-output mod-output-disconnected" title="{{name}}" mod-role="output-cv-port" mod-port-symbol="{{symbol}}">
+      <div class="mod-pedal-output-image"></div>
+    </div>
+    {{/effect.ports.cv.output}}
+  </div>
+</div>

@@ -27,8 +27,10 @@ check-bundle:
 
 aarch64: | $(BUILD)
 	mkdir -p $(BUNDLE_DIR)
+	rm -rf $(BUNDLE_DIR)/modgui
 	$(AARCH64_CC) $(CFLAGS) -fPIC -shared -Wl,--no-undefined stem-cycler.c -o $(BUNDLE_DIR)/stem-cycler.so
 	cp stem-cycler.ttl manifest.ttl $(BUNDLE_DIR)/
+	cp -R modgui $(BUNDLE_DIR)/
 	tar -C $(BUILD) -czf $(ARCHIVE) $(BUNDLE)
 
 bundle: aarch64 check-bundle

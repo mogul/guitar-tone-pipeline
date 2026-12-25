@@ -12,6 +12,7 @@ import io
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -285,7 +286,7 @@ class AssemblyTests(unittest.TestCase):
         leadin = int(round((REAL_BEATS[9] - REAL_BEATS[5]) * SAMPLE_RATE))
         total = guard + leadin + FRAMES
         expected_loop = round(100.0 * (guard + leadin) / total, 9)
-        self.assertEqual(entry["snapshot_name"], "Rehearsal - " + SONG_TITLE)
+        self.assertEqual(entry["snapshot_name"], "Whole - Rehearsal - " + SONG_TITLE)
         self.assertEqual(entry["total_frames"], total)
         self.assertEqual(entry["loop_start_percent"], expected_loop)
         self.assertEqual(entry["loop_end_percent"], 100.0)
@@ -347,7 +348,7 @@ class AssemblyTests(unittest.TestCase):
         end_frame = int(round(REAL_BEATS[27] * SAMPLE_RATE))
         music = end_frame - start_frame
         total = guard + leadin + music
-        self.assertEqual(entry["snapshot_name"], "Rehearsal - " + SONG_TITLE + " - Bridge")
+        self.assertEqual(entry["snapshot_name"], "Bridge - Rehearsal - " + SONG_TITLE)
         self.assertEqual(entry["total_frames"], total)
         self.assertEqual(entry["music_frames"], music)
         self.assertEqual(entry["loop_start_percent"], round(100.0 * (guard + leadin) / total, 9))
@@ -366,10 +367,56 @@ class AssemblyTests(unittest.TestCase):
 
     def test_rehearsal_names_use_rehearsing_wording(self):
         self.assertEqual(gp.REHEARSAL_BOARD_TITLE, "Rehearsal Backing")
+        self.assertEqual(gp._rehearsal_snapshot_name(SONG_TITLE),
+                         "Whole - Rehearsal - " + SONG_TITLE)
+        self.assertEqual(gp._rehearsal_snapshot_name(SONG_TITLE, "Chorus x6"),
+                         "Chorus x6 - Rehearsal - " + SONG_TITLE)
         for title in (gp._rehearsal_snapshot_name(SONG_TITLE),
                       gp._rehearsal_snapshot_name(SONG_TITLE, "Chorus x6")):
             self.assertIn("Rehearsal", title)
             self.assertNotIn("stem backing", title.lower())
+
+    def test_sections_sort_by_start_and_suffix_duplicate_names(self):
+        raw = [
+            {"name": "Verse x16", "start": 88.99, "end": 119.203},
+            {"name": "Intro x16", "start": 0.0, "end": 33.082},
+            {"name": "Interlude x8", "start": 176.905, "end": 193.238},
+            {"name": "Verse x16", "start": 33.082, "end": 62.773},
+            {"name": "Interlude x8", "start": 74.241, "end": 88.99},
+        ]
+        ordered = gp._rehearsal_sections_ordered(raw)
+        self.assertEqual(
+            [(item["name"], item["original_name"]) for item in ordered],
+            [("Intro x16", "Intro x16"),
+             ("Verse x16", "Verse x16"),
+             ("Interlude x8", "Interlude x8"),
+             ("Verse x16 (2)", "Verse x16"),
+             ("Interlude x8 (2)", "Interlude x8")])
+        self.assertEqual([item["start"] for item in ordered], sorted(item["start"] for item in raw))
+        with self.assertRaises(gp.PipelineError) as ctx:
+            gp._find_named_section(ordered, "Verse x16")
+        self.assertIn("ambiguous", str(ctx.exception))
+        self.assertEqual(gp._find_named_section(ordered, "Verse x16 (2)")["start"], 88.99)
+        self.assertEqual(gp._find_named_section(ordered, "interlude x8")["start"], 74.241)
+
+    def test_per_song_tag_is_reused_across_old_and_new_snapshots(self):
+        song = SONG_TITLE
+        state = {"rehearsal": {}}
+        tags_by_name = {
+            "Rehearsal - " + song: 1,
+            "Rehearsal - " + song + " - Chorus x6": 4,
+            "Whole - Rehearsal - Other Song": 9,
+        }
+        self.assertEqual(
+            gp._choose_rehearsal_song_tag({}, song, tags_by_name, {1, 4, 9}, state), 1)
+        self.assertEqual(
+            gp._choose_rehearsal_song_tag({}, song, {"Chorus x7 - Rehearsal - " + song: 5},
+                                          {5}, state), 5)
+        self.assertEqual(
+            gp._choose_rehearsal_song_tag({"song_tag": 3}, song, tags_by_name, {1, 4, 9}, state), 3)
+        fresh = gp._choose_rehearsal_song_tag({}, "Fresh Song", {}, {7, 8}, state)
+        self.assertNotIn(fresh, (0, 7, 8))
+        self.assertTrue(1 <= fresh <= 127)
 
     def test_cycler_tag_allocation_picks_unused_nonzero_value(self):
         state = {"rehearsal": {"snapshot_tags": {
@@ -379,6 +426,287 @@ class AssemblyTests(unittest.TestCase):
         tag = gp._allocate_cycler_tag(state, {0, 1, 2})
         self.assertNotIn(tag, (0, 1, 2))
         self.assertTrue(1 <= tag <= 127)
+
+
+class RehearsalLoadWaitTests(unittest.TestCase):
+    def test_waits_until_every_player_length_matches_set_frames(self):
+        entry = {"snapshot_name": "Whole - Rehearsal - Test Song",
+                 "total_frames": 88200, "sample_rate": 44100}
+        calls = []
+
+        def fake_read(base, settle=0.25):
+            calls.append(base)
+            length = 2.0 if len(calls) >= 2 else 1.0
+            players = {name: {"outputs": {"length": length}}
+                       for name in ("drums", "bass", "vocals", "click")}
+            if len(calls) == 2:
+                players["vocals"]["outputs"]["length"] = 1.0
+            return {"players": players}
+
+        old_read = gp._read_rehearsal_live
+        old_sleep = gp.time.sleep
+        gp._read_rehearsal_live = fake_read
+        gp.time.sleep = lambda _seconds: None
+        try:
+            lengths = gp._wait_rehearsal_files_loaded("http://test", entry, timeout=5.0)
+        finally:
+            gp._read_rehearsal_live = old_read
+            gp.time.sleep = old_sleep
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(lengths, {"drums": 2.0, "bass": 2.0, "vocals": 2.0, "click": 2.0})
+
+    def test_waits_for_other_song_paths_and_stable_lengths(self):
+        targets = {name: "/other/%s.flac" % name for name in ("drums", "bass", "vocals", "click")}
+        now = [0.0]
+        calls = []
+
+        def fake_read(base, settle=0.25):
+            calls.append(now[0])
+            players = {}
+            for name in targets:
+                path = "/old/%s.flac" % name if len(calls) <= 2 else targets[name]
+                players[name] = {
+                    "outputs": {"length": 123.4},
+                    "parameters": {gp.AUDIOFILE_PATH_PARAM: ("1", path)},
+                }
+            return {"players": players}
+
+        old_read = gp._read_rehearsal_live
+        old_time = gp.time.time
+        old_sleep = gp.time.sleep
+        gp._read_rehearsal_live = fake_read
+        gp.time.time = lambda: now[0]
+        gp.time.sleep = lambda seconds: now.__setitem__(0, now[0] + seconds)
+        try:
+            lengths = gp._wait_rehearsal_player_lengths(
+                "http://test", targets=targets, timeout=5.0, stable_seconds=0.5)
+        finally:
+            gp._read_rehearsal_live = old_read
+            gp.time.time = old_time
+            gp.time.sleep = old_sleep
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(lengths, {name: 123.4 for name in targets})
+
+    def test_settles_other_song_snapshot_with_expected_seconds(self):
+        entry = {"snapshot_name": "Whole - Rehearsal - Other Song",
+                 "total_frames": 0, "loop_start_percent": 2.0, "loop_end_percent": 100.0}
+        now = [0.0]
+        calls = []
+        applied = []
+
+        def fake_read(base, settle=0.25):
+            calls.append(now[0])
+            players = {name: {"outputs": {"length": 123.4},
+                              "ports": {"loop_start": 2.0, "loop_end": 100.0, "volume": 100.0}}
+                       for name in ("drums", "bass", "vocals", "click")}
+            return {"players": players}
+
+        old_read = gp._read_rehearsal_live
+        old_apply = gp._apply_rehearsal_player_settings
+        old_time = gp.time.time
+        old_sleep = gp.time.sleep
+        gp._read_rehearsal_live = fake_read
+        gp._apply_rehearsal_player_settings = lambda s, o, instance, *_args: applied.append(instance)
+        gp.time.time = lambda: now[0]
+        gp.time.sleep = lambda seconds: now.__setitem__(0, now[0] + seconds)
+        try:
+            result = gp._settle_rehearsal_player_settings(
+                "http://test", "sender", "observer", entry, "enabled",
+                stable_seconds=0.5, timeout=5.0, expected_seconds=123.4)
+        finally:
+            gp._read_rehearsal_live = old_read
+            gp._apply_rehearsal_player_settings = old_apply
+            gp.time.time = old_time
+            gp.time.sleep = old_sleep
+        self.assertIsNotNone(result)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(applied, [])
+
+    def test_reapplies_settings_when_loop_start_resets_and_waits_for_stability(self):
+        entry = {"snapshot_name": "Whole - Rehearsal - Test Song",
+                 "total_frames": 44100, "sample_rate": 44100,
+                 "loop_start_percent": 1.25, "loop_end_percent": 100.0}
+        now = [0.0]
+        calls = []
+        applied = []
+
+        def fake_read(base, settle=0.25):
+            calls.append(base)
+            loop_start = 0.0 if len(calls) == 1 else 1.25
+            players = {name: {"outputs": {"length": 1.0},
+                              "ports": {"loop_start": loop_start, "loop_end": 100.0, "volume": 100.0}}
+                       for name in ("drums", "bass", "vocals", "click")}
+            return {"players": players}
+
+        old_read = gp._read_rehearsal_live
+        old_apply = gp._apply_rehearsal_player_settings
+        old_time = gp.time.time
+        old_sleep = gp.time.sleep
+        gp._read_rehearsal_live = fake_read
+        gp._apply_rehearsal_player_settings = lambda s, o, instance, *_args: applied.append(instance)
+        gp.time.time = lambda: now[0]
+        gp.time.sleep = lambda seconds: now.__setitem__(0, now[0] + seconds)
+        try:
+            gp._settle_rehearsal_player_settings(
+                "http://test", "sender", "observer", entry, "enabled",
+                stable_seconds=0.5, timeout=5.0)
+        finally:
+            gp._read_rehearsal_live = old_read
+            gp._apply_rehearsal_player_settings = old_apply
+            gp.time.time = old_time
+            gp.time.sleep = old_sleep
+        self.assertEqual(applied, [instance for _role, instance in gp.REHEARSAL_PLAYERS])
+        self.assertEqual(len(calls), 4)
+
+    def test_settles_snapshot_zero_after_final_load_before_save(self):
+        events = []
+
+        class FakeWS:
+            def __init__(self, host, port):
+                events.append(("ws", host, port))
+
+            def close(self):
+                events.append(("close",))
+
+        originals = (gp._ui_host_port, gp._WebSocket, gp.time.sleep,
+                     gp._wait_rehearsal_files_loaded, gp._apply_rehearsal_player_settings,
+                     gp._settle_rehearsal_player_settings, gp._modui_param_set)
+        gp._ui_host_port = lambda base: ("127.0.0.1", 8765)
+        gp._WebSocket = FakeWS
+        gp.time.sleep = lambda seconds: None
+        gp._wait_rehearsal_files_loaded = lambda base, entry: events.append(
+            ("wait", entry["snapshot_name"]))
+        gp._apply_rehearsal_player_settings = lambda s, o, instance, *_args: events.append(
+            ("apply", instance))
+        gp._settle_rehearsal_player_settings = lambda base, s, o, entry, cv, **kw: events.append(
+            ("settle", entry["snapshot_name"], cv, kw.get("expected_seconds")))
+        gp._modui_param_set = lambda s, o, port, value: events.append(("param", port, value))
+        try:
+            gp._settle_snapshot_zero_after_load(
+                "http://test",
+                {"snapshot_name": "Chorus x6 - Rehearsal - Test Song",
+                 "loop_start_percent": 4.5, "loop_end_percent": 100.0,
+                 "total_frames": 44100, "sample_rate": 44100, "tag": 5, "targets": {}},
+                "enabled")
+        finally:
+            (gp._ui_host_port, gp._WebSocket, gp.time.sleep,
+             gp._wait_rehearsal_files_loaded, gp._apply_rehearsal_player_settings,
+             gp._settle_rehearsal_player_settings, gp._modui_param_set) = originals
+        stages = [event[0] for event in events]
+        applies = [index for index, stage in enumerate(stages) if stage == "apply"]
+        self.assertLess(stages.index("wait"), min(applies))
+        self.assertLess(max(applies), stages.index("settle"))
+        self.assertIn(("settle", "Chorus x6 - Rehearsal - Test Song", "enabled", None), events)
+        self.assertIn(("param", gp.STEM_CYCLER_INSTANCE + "/tag", 5.0), events)
+        self.assertIn(("param", gp.STEM_CYCLER_INSTANCE + "/next", 0.5), events)
+        for flip in gp.STEM_CYCLER_FLIPS:
+            self.assertIn(("param", gp.STEM_CYCLER_INSTANCE + "/" + flip, 0.5), events)
+        tag_events = [event for event in events
+                      if event[0] == "param" and event[1] == gp.STEM_CYCLER_INSTANCE + "/tag"]
+        self.assertEqual(tag_events, [("param", gp.STEM_CYCLER_INSTANCE + "/tag", 0.0),
+                                      ("param", gp.STEM_CYCLER_INSTANCE + "/tag", 5.0)])
+        params = [event for event in events if event[0] == "param"]
+        next_index = params.index(("param", gp.STEM_CYCLER_INSTANCE + "/next", 0.5))
+        self.assertLess(params.index(tag_events[-1]), next_index)
+        self.assertLess(params.index(("param", gp.STEM_CYCLER_INSTANCE + "/flip_vocals", 0.5)),
+                        params.index(tag_events[0]))
+
+    def test_settles_other_song_snapshot_zero_with_its_stored_tag_and_lengths(self):
+        events = []
+
+        class FakeWS:
+            def __init__(self, host, port):
+                pass
+
+            def close(self):
+                pass
+
+        originals = (gp._ui_host_port, gp._WebSocket, gp.time.sleep,
+                     gp._wait_rehearsal_player_lengths, gp._apply_rehearsal_player_settings,
+                     gp._settle_rehearsal_player_settings, gp._modui_param_set)
+        gp._ui_host_port = lambda base: ("127.0.0.1", 8765)
+        gp._WebSocket = FakeWS
+        gp.time.sleep = lambda seconds: None
+        gp._wait_rehearsal_player_lengths = lambda base, targets=None: (
+            events.append(("lengths", targets)) or
+            {"drums": 123.4, "bass": 123.4, "vocals": 123.4, "click": 123.4})
+        gp._apply_rehearsal_player_settings = lambda s, o, instance, *_args: events.append(
+            ("apply", instance))
+        gp._settle_rehearsal_player_settings = lambda base, s, o, entry, cv, **kw: events.append(
+            ("settle", entry["snapshot_name"], cv, kw.get("expected_seconds")))
+        gp._modui_param_set = lambda s, o, port, value: events.append(("param", port, value))
+        try:
+            gp._settle_snapshot_zero_after_load(
+                "http://test",
+                {"snapshot_name": "Whole - Rehearsal - Other Song",
+                 "loop_start_percent": 2.0, "loop_end_percent": 100.0,
+                 "total_frames": 0, "sample_rate": 44100.0, "tag": 9,
+                 "targets": {"drums": "/other/drums.flac"}},
+                "enabled")
+        finally:
+            (gp._ui_host_port, gp._WebSocket, gp.time.sleep,
+             gp._wait_rehearsal_player_lengths, gp._apply_rehearsal_player_settings,
+             gp._settle_rehearsal_player_settings, gp._modui_param_set) = originals
+        self.assertIn(("lengths", {"drums": "/other/drums.flac"}), events)
+        self.assertIn(("settle", "Whole - Rehearsal - Other Song", "enabled", 123.4), events)
+        self.assertIn(("param", gp.STEM_CYCLER_INSTANCE + "/tag", 9.0), events)
+
+
+class SnapshotZeroOwnerTests(unittest.TestCase):
+    def test_owner_reads_non_whole_current_song_entry(self):
+        entries = [
+            {"kind": "whole", "snapshot_name": "Whole - Rehearsal - Current Song",
+             "loop_start_percent": 1.0, "loop_end_percent": 100.0,
+             "total_frames": 1000, "sample_rate": 1000, "tag": 2,
+             "targets": {"drums": "/whole/drums.flac"}},
+            {"kind": "section", "snapshot_name": "Chorus x6 - Rehearsal - Current Song",
+             "loop_start_percent": 9.0, "loop_end_percent": 100.0,
+             "total_frames": 500, "sample_rate": 1000, "tag": 2,
+             "targets": {"drums": "/section/drums.flac"}},
+        ]
+        owner = gp._snapshot_zero_owner(
+            "http://test", "/bundle", {0: "Chorus x6 - Rehearsal - Current Song"}, entries, None)
+        self.assertEqual(owner["loop_start_percent"], 9.0)
+        self.assertEqual(owner["total_frames"], 500)
+        self.assertEqual(owner["targets"], {"drums": "/section/drums.flac"})
+        whole = gp._snapshot_zero_owner(
+            "http://test", "/bundle", {0: "Whole - Rehearsal - Current Song"}, entries, None)
+        self.assertEqual(whole["loop_start_percent"], 1.0)
+        self.assertEqual(whole["total_frames"], 1000)
+
+    def test_owner_reads_other_song_snapshot_zero_from_saved_bundle(self):
+        data = {"cycler": {"ports": {"tag": 9.0, "next": 0.5}}}
+        targets = {}
+        for name in ("drums", "bass", "vocals", "click"):
+            path = "/other/%s.flac" % name
+            targets[name] = path
+            data[name] = {
+                "parameters": {gp.AUDIOFILE_PATH_PARAM: [path, "p"]},
+                "ports": {"loop_start": 4.5, "loop_end": 100.0, "volume": 100.0},
+            }
+        payload_doc = {"snapshots": [
+            {"name": "Whole - Rehearsal - Other Song", "data": data},
+            {"name": "Chorus x6 - Rehearsal - Current Song", "data": {}},
+        ]}
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w:gz") as tf:
+            blob = json.dumps(payload_doc).encode("utf-8")
+            info = tarfile.TarInfo("bundle/snapshots.json")
+            info.size = len(blob)
+            tf.addfile(info, io.BytesIO(blob))
+        opener = _PackBundleOpener(out.getvalue())
+        entries = [{"kind": "whole", "snapshot_name": "Chorus x6 - Rehearsal - Current Song",
+                    "loop_start_percent": 9.0, "loop_end_percent": 100.0,
+                    "total_frames": 500, "sample_rate": 1000, "tag": 2,
+                    "targets": {"drums": "/current/drums.flac"}}]
+        owner = gp._snapshot_zero_owner(
+            "http://test", "/bundle", {0: "Whole - Rehearsal - Other Song"}, entries, opener)
+        self.assertEqual(owner["snapshot_name"], "Whole - Rehearsal - Other Song")
+        self.assertEqual(owner["loop_start_percent"], 4.5)
+        self.assertEqual(owner["loop_end_percent"], 100.0)
+        self.assertEqual(owner["tag"], 9)
+        self.assertEqual(owner["total_frames"], 0)
+        self.assertEqual(owner["targets"], targets)
 
 
 if __name__ == "__main__":
@@ -540,7 +868,8 @@ class CvFallbackTests(unittest.TestCase):
         self.assertTrue(all(port == "enabled" for source, _l, _i, port, *_rest in maps if source == "run"))
 
 
-def _fallback_bundle_bytes(title="Rehearsal - Test Song", cv_mode="bypass", bypassed=True, seek=100.0):
+def _fallback_bundle_bytes(title="Whole - Rehearsal - Test Song", cv_mode="bypass", bypassed=True, seek=100.0,
+                           leading_snapshots=None, flips=None, ttl_flips=None):
     names = ("drums", "bass", "vocals", "click")
     targets = {name: "/home/pistomp/data/user-files/Audio Tracks/test-%s.flac" % name for name in names}
     nam_target = "/home/pistomp/data/user-files/NAM Models/test.nam"
@@ -553,9 +882,11 @@ def _fallback_bundle_bytes(title="Rehearsal - Test Song", cv_mode="bypass", bypa
     for name in names:
         data[name] = {"parameters": {gp.AUDIOFILE_PATH_PARAM: targets[name]},
                       "ports": dict(player_ports), "bypassed": bypassed}
-    data["cycler"] = {"ports": {"tag": 7.0, "next": 0.5}}
-    snapshots = {"snapshots": [
-        {"name": "Default", "data": {}},
+    flip_ports = {"flip_bass": 0.5, "flip_drums": 0.5, "flip_vocals": 0.5}
+    if flips:
+        flip_ports.update(flips)
+    data["cycler"] = {"ports": dict({"tag": 7.0, "next": 0.5}, **flip_ports)}
+    snapshots = {"snapshots": list(leading_snapshots or []) + [
         {"name": title, "data": data},
     ]}
     addresses = {}
@@ -578,7 +909,12 @@ def _fallback_bundle_bytes(title="Rehearsal - Test Song", cv_mode="bypass", bypa
     for src, dst in arcs:
         ttl_lines.append("ingen:tail <%s> ; ingen:head <%s> ." % (src, dst))
     ttl_lines.append(
-        "<cycler/next> midi:binding [ midi:channel 13 ; midi:controllerNumber 63 ; ] .")
+        "<cycler/next> midi:binding [ midi:channel 13 ; midi:controllerNumber 61 ; ] .")
+    ttl_flip_ports = {"flip_bass": 0.5, "flip_drums": 0.5, "flip_vocals": 0.5}
+    if ttl_flips:
+        ttl_flip_ports.update(ttl_flips)
+    for flip, value in ttl_flip_ports.items():
+        ttl_lines.append("<cycler/%s> ingen:value %s ; a lv2:ControlPort ." % (flip, "%f" % value))
     ttl = "\n".join(ttl_lines).encode("utf-8")
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as tf:
@@ -590,7 +926,7 @@ def _fallback_bundle_bytes(title="Rehearsal - Test Song", cv_mode="bypass", bypa
             info = tarfile.TarInfo(rel)
             info.size = len(payload)
             tf.addfile(info, io.BytesIO(payload))
-    entry = {"snapshot_name": title, "snapshot_index": 1, "targets": targets,
+    entry = {"snapshot_name": title, "snapshot_index": 0, "targets": targets,
              "loop_start_percent": 12.5, "loop_end_percent": 100.0, "tag": 7}
     return out.getvalue(), entry, nam_target, {"input_level": 0.0, "output_level": 0.0}
 
@@ -626,6 +962,16 @@ class CvFallbackVerifyTests(unittest.TestCase):
             [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertEqual(verified["cv_mode"], "enabled")
 
+    def test_verify_accepts_another_song_snapshot_before_current_song(self):
+        payload, entry, nam_target, levels = _fallback_bundle_bytes(
+            cv_mode="enabled", bypassed=False,
+            leading_snapshots=[{"name": "Whole - Rehearsal - First Song", "data": {}}])
+        verified = gp._verify_rehearsal_bundle(
+            "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+            [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
+        self.assertEqual(verified["snapshot_names"][0], "Whole - Rehearsal - First Song")
+        self.assertIn(entry["snapshot_name"], verified["snapshots"])
+
     def test_verify_rejects_snapshot_seek_zero(self):
         payload, entry, nam_target, levels = _fallback_bundle_bytes(cv_mode="enabled", bypassed=False, seek=0.0)
         with self.assertRaises(gp.PipelineError) as ctx:
@@ -633,6 +979,24 @@ class CvFallbackVerifyTests(unittest.TestCase):
                 "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
                 [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertIn("seek is 0.0, expected 100.0", str(ctx.exception))
+
+    def test_verify_rejects_snapshot_flip_left_at_old_default(self):
+        payload, entry, nam_target, levels = _fallback_bundle_bytes(
+            cv_mode="enabled", bypassed=False, flips={"flip_drums": 0.0})
+        with self.assertRaises(gp.PipelineError) as ctx:
+            gp._verify_rehearsal_bundle(
+                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
+        self.assertIn("cycler flip_drums is 0.0, expected 0.5", str(ctx.exception))
+
+    def test_verify_rejects_ttl_flip_left_at_old_default(self):
+        payload, entry, nam_target, levels = _fallback_bundle_bytes(
+            cv_mode="enabled", bypassed=False, ttl_flips={"flip_bass": 0.0})
+        with self.assertRaises(gp.PipelineError) as ctx:
+            gp._verify_rehearsal_bundle(
+                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
+        self.assertIn("TTL cycler/flip_bass is '0.000000', expected 0.5", str(ctx.exception))
 
 
 class LiveHelperStateTests(unittest.TestCase):
@@ -812,3 +1176,166 @@ class WebSocketEchoTests(unittest.TestCase):
         finally:
             ws.close()
             server.close()
+
+
+def _cycler_info(version="1.0", state=False, flips=False, gui=False):
+    control_in = [{"symbol": "next"}, {"symbol": "tag"}]
+    if flips:
+        control_in += [{"symbol": "flip_bass"}, {"symbol": "flip_drums"}, {"symbol": "flip_vocals"}]
+    control_out = [{"symbol": "run"}]
+    if state:
+        control_out.append({"symbol": "state"})
+    gui_info = {
+        "resourcesDirectory": "", "iconTemplate": "", "settingsTemplate": "",
+        "javascript": "", "stylesheet": "", "monitoredOutputs": [],
+    }
+    if gui:
+        gui_info.update({
+            "resourcesDirectory": "/home/pistomp/.lv2/stem-cycler.lv2/modgui",
+            "iconTemplate": "/home/pistomp/.lv2/stem-cycler.lv2/modgui/icon.html",
+            "settingsTemplate": "/home/pistomp/.lv2/stem-cycler.lv2/modgui/settings.html",
+            "javascript": "/home/pistomp/.lv2/stem-cycler.lv2/modgui/javascript.js",
+            "stylesheet": "/home/pistomp/.lv2/stem-cycler.lv2/modgui/stylesheet.css",
+            "monitoredOutputs": ["state"],
+        })
+    return {
+        "valid": True, "uri": gp.STEM_CYCLER_URI,
+        "binary": "/home/pistomp/.lv2/stem-cycler.lv2/stem-cycler.so",
+        "version": version, "gui": gui_info,
+        "ports": {"control": {"input": control_in, "output": control_out}},
+    }
+
+
+class _CyclerInstallOpener:
+    def __init__(self, before, after):
+        self.before = before
+        self.after = after
+        self.installed = False
+        self.calls = []
+
+    def open(self, req, timeout=600):
+        self.calls.append((req.method, req.full_url, req.data))
+        if "/effect/install/" in req.full_url and req.method == "POST":
+            self.installed = True
+            payload = {"ok": True, "result": {"ok": True, "installed": [gp.STEM_CYCLER_URI]}}
+            return _RehearsalRecordingResponse(200, json.dumps(payload).encode("utf-8"))
+        if "/effect/get" in req.full_url:
+            info = self.after if self.installed else self.before
+            return _RehearsalRecordingResponse(200, json.dumps(info).encode("utf-8"))
+        return _RehearsalRecordingResponse(404, b"not found")
+
+
+class CyclerNeutralTests(unittest.TestCase):
+    def test_park_flips_writes_neutral_for_every_flip(self):
+        events = []
+        originals = (gp._modui_param_set, gp.time.sleep)
+        gp._modui_param_set = lambda s, o, port, value: events.append((port, value))
+        gp.time.sleep = lambda seconds: None
+        try:
+            gp._park_cycler_flips("sender", "observer")
+        finally:
+            gp._modui_param_set, gp.time.sleep = originals
+        self.assertEqual(events, [(gp.STEM_CYCLER_INSTANCE + "/" + flip, 0.5)
+                                  for flip in gp.STEM_CYCLER_FLIPS])
+
+    def test_reset_cycler_state_moves_tag_away_and_back(self):
+        events = []
+        originals = (gp._modui_param_set, gp.time.sleep)
+        gp._modui_param_set = lambda s, o, port, value: events.append((port, value))
+        gp.time.sleep = lambda seconds: events.append(("sleep", seconds))
+        try:
+            gp._reset_cycler_state("sender", "observer", 9)
+            gp._reset_cycler_state("sender", "observer", 0)
+        finally:
+            gp._modui_param_set, gp.time.sleep = originals
+        self.assertEqual(events, [
+            (gp.STEM_CYCLER_INSTANCE + "/tag", 0.0), ("sleep", 0.15),
+            (gp.STEM_CYCLER_INSTANCE + "/tag", 9.0),
+            (gp.STEM_CYCLER_INSTANCE + "/tag", 1.0), ("sleep", 0.15),
+            (gp.STEM_CYCLER_INSTANCE + "/tag", 0.0),
+        ])
+
+
+class StemCyclerInstallTests(unittest.TestCase):
+    def test_missing_predicate_requires_state_flips_version_and_gui(self):
+        self.assertEqual(gp._stem_cycler_missing(_cycler_info("1.0")),
+                         ["port state", "port flip_bass", "port flip_drums",
+                          "port flip_vocals", "version 1.2.0 (got '1.0')",
+                          "gui resourcesDirectory", "gui iconTemplate",
+                          "gui settingsTemplate", "gui javascript", "gui stylesheet",
+                          "gui monitoredOutputs state"])
+        self.assertEqual(gp._stem_cycler_missing(_cycler_info("1.1", True, True, True)),
+                         ["version 1.2.0 (got '1.1')"])
+        self.assertEqual(gp._stem_cycler_missing(_cycler_info("1.2", True, True, True)), [])
+
+    def test_valid_1_1_binary_does_not_skip_install(self):
+        with tempfile.NamedTemporaryFile(prefix="stem-cycler-", suffix=".tar.gz", delete=False) as fh:
+            fh.write(b"new stem cycler archive")
+            archive = fh.name
+        try:
+            opener = _CyclerInstallOpener(_cycler_info("1.1", True, True, True),
+                                          _cycler_info("1.2", True, True, True))
+            result = gp._ensure_stem_cycler_installed(
+                "http://pistomp.invalid", opener, HERE, bundle_path=archive)
+        finally:
+            os.remove(archive)
+        self.assertTrue(result["installed"])
+        self.assertEqual(result["version"], "1.2")
+        install_calls = [url for method, url, _data in opener.calls
+                         if method == "POST" and "/effect/install/" in url]
+        self.assertEqual(len(install_calls), 1)
+        self.assertEqual(install_calls[0], "http://pistomp.invalid/effect/install/")
+
+    def test_current_bundle_skips_install(self):
+        opener = _CyclerInstallOpener(
+            _cycler_info("1.2", True, True, True), _cycler_info("1.2", True, True, True))
+        result = gp._ensure_stem_cycler_installed(
+            "http://pistomp.invalid", opener, HERE, bundle_path="not-used")
+        self.assertFalse(result["installed"])
+        self.assertEqual(result["version"], "1.2")
+        self.assertFalse(any("/effect/install/" in url for _method, url, _data in opener.calls))
+
+    def test_missing_archive_builds_with_working_container_engine(self):
+        repo = tempfile.mkdtemp(prefix="stem-cycler-repo-")
+        self.addCleanup(shutil.rmtree, repo, True)
+        lv2_dir = os.path.join(repo, "stem-cycler.lv2")
+        os.makedirs(lv2_dir)
+        with open(os.path.join(lv2_dir, "build-aarch64.sh"), "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\n")
+        runs = []
+
+        class _Probe:
+            def __init__(self, returncode):
+                self.returncode = returncode
+                self.stdout = ""
+                self.stderr = ""
+
+        def fake_run(cmd, **kwargs):
+            runs.append((list(cmd), kwargs.get("cwd"), dict(kwargs.get("env") or {})))
+            if cmd[1:] == ["images"]:
+                return _Probe(0 if cmd[0].endswith("docker") else 1)
+            if cmd[1:3] == ["image", "exists"]:
+                return _Probe(1)
+            if cmd == ["bash", "build-aarch64.sh"]:
+                archive = os.path.join(lv2_dir, "build", "stem-cycler.lv2.tar.gz")
+                os.makedirs(os.path.dirname(archive), exist_ok=True)
+                with open(archive, "wb") as fh:
+                    fh.write(b"new stem cycler archive")
+                return _Probe(0)
+            raise AssertionError("unexpected command %r" % (cmd,))
+
+        opener = _CyclerInstallOpener(_cycler_info("1.1", True, True, True),
+                                      _cycler_info("1.2", True, True, True))
+        originals = (gp.shutil.which, gp.subprocess.run)
+        gp.shutil.which = lambda name: {"podman": "/usr/bin/podman", "docker": "/usr/bin/docker"}.get(name)
+        gp.subprocess.run = fake_run
+        try:
+            result = gp._ensure_stem_cycler_installed("http://pistomp.invalid", opener, repo)
+        finally:
+            gp.shutil.which, gp.subprocess.run = originals
+        self.assertTrue(result["installed"])
+        self.assertEqual(result["version"], "1.2")
+        bash_runs = [r for r in runs if r[0] == ["bash", "build-aarch64.sh"]]
+        self.assertEqual(len(bash_runs), 1)
+        self.assertEqual(bash_runs[0][1], lv2_dir)
+        self.assertEqual(bash_runs[0][2].get("ENGINE"), "docker")
