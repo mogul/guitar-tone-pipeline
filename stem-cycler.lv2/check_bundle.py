@@ -6,7 +6,7 @@ from pathlib import Path
 
 PLUGIN_URI = "urn:mogul:stem-cycler"
 EXPECTED_MINOR_VERSION = 1
-EXPECTED_MICRO_VERSION = 2
+EXPECTED_MICRO_VERSION = 4
 EXPECTED_PORTS = [
     # symbol, index, kind, default, min, max, name, properties
     ("next", 0, "input", 0.5, 0.0, 1.0, "Next", set()),
@@ -20,6 +20,12 @@ EXPECTED_PORTS = [
     ("flip_drums", 8, "input", 0.5, 0.0, 1.0, "Flip Drums", {"pprops:trigger", "lv2:toggled"}),
     ("flip_vocals", 9, "input", 0.5, 0.0, 1.0, "Flip Vocals", {"pprops:trigger", "lv2:toggled"}),
     ("state", 10, "control_output", 0.0, 0.0, 7.0, "State", {"lv2:integer"}),
+    ("pre_roll", 11, "input", 0.0, 0.0, 10.0, "Pre-roll", set()),
+    ("stem_run", 12, "output", 0.0, 0.0, 10.0, "Stem Run", set()),
+    ("stem_seek", 13, "output", 10.0, 0.0, 10.0, "Stem Seek", set()),
+    ("snapshot", 14, "input", 0.0, 0.0, 127.0, "Snapshot", {"lv2:integer"}),
+    ("click_loop", 15, "input", 0.0, 0.0, 100.0, "Click Loop", set()),
+    ("click_loop_cv", 16, "output", 0.0, 0.0, 10.0, "Click Loop", set()),
 ]
 EXPECTED_MODGUI_FILES = {
     "modgui:resourcesDirectory": "<modgui>",
