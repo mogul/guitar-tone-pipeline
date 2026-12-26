@@ -47,6 +47,7 @@ REAL_GRID_DOC = {
     "beats": REAL_BEATS,
 }
 SONG_TITLE = "Lenny Kravitz - Are You Gonna Go My Way"
+SONG_LABEL = "AYGGMW"
 SAMPLE_RATE = 44100
 CHANNELS = 2
 FRAMES = int(round(REAL_GRID_DOC["duration"] * SAMPLE_RATE))
@@ -286,7 +287,7 @@ class AssemblyTests(unittest.TestCase):
         leadin = int(round((REAL_BEATS[9] - REAL_BEATS[5]) * SAMPLE_RATE))
         total = guard + leadin + FRAMES
         expected_loop = round(100.0 * (guard + leadin) / total, 9)
-        self.assertEqual(entry["snapshot_name"], "Whole - Rehearsal - " + SONG_TITLE)
+        self.assertEqual(entry["snapshot_name"], "Whole - Rehearsal - " + SONG_LABEL)
         self.assertEqual(entry["total_frames"], total)
         self.assertEqual(entry["loop_start_percent"], expected_loop)
         self.assertEqual(entry["loop_end_percent"], 100.0)
@@ -348,7 +349,7 @@ class AssemblyTests(unittest.TestCase):
         end_frame = int(round(REAL_BEATS[27] * SAMPLE_RATE))
         music = end_frame - start_frame
         total = guard + leadin + music
-        self.assertEqual(entry["snapshot_name"], "Bridge - Rehearsal - " + SONG_TITLE)
+        self.assertEqual(entry["snapshot_name"], "Bridge - Rehearsal - " + SONG_LABEL)
         self.assertEqual(entry["total_frames"], total)
         self.assertEqual(entry["music_frames"], music)
         self.assertEqual(entry["loop_start_percent"], round(100.0 * (guard + leadin) / total, 9))
@@ -365,16 +366,28 @@ class AssemblyTests(unittest.TestCase):
         self.assertIn("whole", state["rehearsal"]["sets"])
         self.assertIn("section:Bridge", state["rehearsal"]["sets"])
 
-    def test_rehearsal_names_use_rehearsing_wording(self):
+    def test_rehearsal_names_use_rehearsing_wording_and_song_abbreviation(self):
         self.assertEqual(gp.REHEARSAL_BOARD_TITLE, "Rehearsal Backing")
         self.assertEqual(gp._rehearsal_snapshot_name(SONG_TITLE),
-                         "Whole - Rehearsal - " + SONG_TITLE)
+                         "Whole - Rehearsal - " + SONG_LABEL)
         self.assertEqual(gp._rehearsal_snapshot_name(SONG_TITLE, "Chorus x6"),
-                         "Chorus x6 - Rehearsal - " + SONG_TITLE)
+                         "Chorus x6 - Rehearsal - " + SONG_LABEL)
+        self.assertEqual(gp._rehearsal_snapshot_name("Green Day - When I Come Around"),
+                         "Whole - Rehearsal - WICA")
         for title in (gp._rehearsal_snapshot_name(SONG_TITLE),
                       gp._rehearsal_snapshot_name(SONG_TITLE, "Chorus x6")):
             self.assertIn("Rehearsal", title)
             self.assertNotIn("stem backing", title.lower())
+            self.assertNotIn("Lenny Kravitz", title)
+
+    def test_rehearsal_snapshot_membership_matches_new_and_legacy_song_names(self):
+        self.assertTrue(gp._rehearsal_song_snapshot("Whole - Rehearsal - " + SONG_LABEL, SONG_TITLE))
+        self.assertTrue(gp._rehearsal_song_snapshot("Chorus x6 - Rehearsal - " + SONG_LABEL, SONG_TITLE))
+        self.assertTrue(gp._rehearsal_song_snapshot("Whole - Rehearsal - " + SONG_TITLE, SONG_TITLE))
+        self.assertTrue(gp._rehearsal_song_snapshot("Chorus x6 - Rehearsal - " + SONG_TITLE, SONG_TITLE))
+        self.assertTrue(gp._rehearsal_song_snapshot("Rehearsal - " + SONG_TITLE, SONG_TITLE))
+        self.assertFalse(gp._rehearsal_song_snapshot("Whole - Rehearsal - Other Song", SONG_TITLE))
+        self.assertFalse(gp._rehearsal_song_snapshot("Chorus x6 - Rehearsal - WICA", SONG_TITLE))
 
     def test_sections_sort_by_start_and_suffix_duplicate_names(self):
         raw = [
@@ -412,6 +425,9 @@ class AssemblyTests(unittest.TestCase):
         self.assertEqual(
             gp._choose_rehearsal_song_tag({}, song, {"Chorus x7 - Rehearsal - " + song: 5},
                                           {5}, state), 5)
+        self.assertEqual(
+            gp._choose_rehearsal_song_tag(
+                {}, song, {"Whole - Rehearsal - " + SONG_LABEL: 6}, {6}, state), 6)
         self.assertEqual(
             gp._choose_rehearsal_song_tag({"song_tag": 3}, song, tags_by_name, {1, 4, 9}, state), 3)
         fresh = gp._choose_rehearsal_song_tag({}, "Fresh Song", {}, {7, 8}, state)
@@ -497,7 +513,8 @@ class RehearsalLoadWaitTests(unittest.TestCase):
         def fake_read(base, settle=0.25):
             calls.append(now[0])
             players = {name: {"outputs": {"length": 123.4},
-                              "ports": {"loop_start": 2.0, "loop_end": 100.0, "volume": 100.0}}
+                              "ports": {"loop_start": 2.0, "loop_end": 100.0,
+                                        "volume": 100.0, "seek": 100.0}}
                        for name in ("drums", "bass", "vocals", "click")}
             return {"players": players}
 
@@ -534,7 +551,45 @@ class RehearsalLoadWaitTests(unittest.TestCase):
             calls.append(base)
             loop_start = 0.0 if len(calls) == 1 else 1.25
             players = {name: {"outputs": {"length": 1.0},
-                              "ports": {"loop_start": loop_start, "loop_end": 100.0, "volume": 100.0}}
+                              "ports": {"loop_start": loop_start, "loop_end": 100.0,
+                                        "volume": 100.0, "seek": 100.0}}
+                       for name in ("drums", "bass", "vocals", "click")}
+            return {"players": players}
+
+        old_read = gp._read_rehearsal_live
+        old_apply = gp._apply_rehearsal_player_settings
+        old_time = gp.time.time
+        old_sleep = gp.time.sleep
+        gp._read_rehearsal_live = fake_read
+        gp._apply_rehearsal_player_settings = lambda s, o, instance, *_args: applied.append(instance)
+        gp.time.time = lambda: now[0]
+        gp.time.sleep = lambda seconds: now.__setitem__(0, now[0] + seconds)
+        try:
+            gp._settle_rehearsal_player_settings(
+                "http://test", "sender", "observer", entry, "enabled",
+                stable_seconds=0.5, timeout=5.0)
+        finally:
+            gp._read_rehearsal_live = old_read
+            gp._apply_rehearsal_player_settings = old_apply
+            gp.time.time = old_time
+            gp.time.sleep = old_sleep
+        self.assertEqual(applied, [instance for _role, instance in gp.REHEARSAL_PLAYERS])
+        self.assertEqual(len(calls), 4)
+
+    def test_reapplies_settings_when_seek_resets_after_file_load(self):
+        entry = {"snapshot_name": "Verse x16 - Rehearsal - Test Song",
+                 "total_frames": 44100, "sample_rate": 44100,
+                 "loop_start_percent": 6.5, "loop_end_percent": 100.0}
+        now = [0.0]
+        calls = []
+        applied = []
+
+        def fake_read(base, settle=0.25):
+            calls.append(base)
+            seek = 0.0 if len(calls) == 1 else 100.0
+            players = {name: {"outputs": {"length": 1.0},
+                              "ports": {"loop_start": 6.5, "loop_end": 100.0,
+                                        "volume": 100.0, "seek": seek}}
                        for name in ("drums", "bass", "vocals", "click")}
             return {"players": players}
 
@@ -992,6 +1047,18 @@ class CvFallbackVerifyTests(unittest.TestCase):
             [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertEqual(verified["snapshot_names"][0], "Whole - Rehearsal - First Song")
         self.assertIn(entry["snapshot_name"], verified["snapshots"])
+
+    def test_verify_rejects_legacy_full_title_snapshot_for_same_song(self):
+        payload, entry, nam_target, levels = _fallback_bundle_bytes(
+            title="Whole - Rehearsal - AYGGMW", cv_mode="enabled", bypassed=False,
+            leading_snapshots=[{"name": "Whole - Rehearsal - " + SONG_TITLE, "data": {}}])
+        entry["song"] = SONG_TITLE
+        with self.assertRaises(gp.PipelineError) as ctx:
+            gp._verify_rehearsal_bundle(
+                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
+        self.assertIn("old-format snapshot", str(ctx.exception))
+        self.assertIn("Lenny Kravitz - Are You Gonna Go My Way", str(ctx.exception))
 
     def test_verify_rejects_snapshot_seek_zero(self):
         payload, entry, nam_target, levels = _fallback_bundle_bytes(cv_mode="enabled", bypassed=False, seek=0.0)

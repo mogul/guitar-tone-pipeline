@@ -8,7 +8,7 @@ The full, step-by-step instructions are in [`RUNBOOK.md`](RUNBOOK.md) at the rep
 
 | Path | What it is |
 | --- | --- |
-| `guitar_pipeline.py` | Python 3 standard-library helper (version 0.29.0). Commands: `lookup`, `search`, `add`, `split`, `sections` (local table, shared Google Sheet map, or StemDeck read-back), `backing`, `rehearsal`, `deploy`, `desktop`, `youtube`, `practice`, `section` and `sync`. |
+| `guitar_pipeline.py` | Python 3 standard-library helper (version 0.30.0). Commands: `lookup`, `search`, `add`, `split`, `sections` (local table, shared Google Sheet map, or StemDeck read-back), `backing`, `rehearsal`, `deploy`, `desktop`, `youtube`, `practice`, `section` and `sync`. |
 | `pistomp_backup.py` | Backs up the Pi-Stomp's custom boards, user files and banks over HTTP, with no SSH needed. |
 | `RUNBOOK.md` | The complete runbook: what to install, per-song steps, the one-command YouTube import, Pi-Stomp setup and update, the Rehearsal Backing board, mod-host patching, the MOD Desktop practice stage, backup and restore, and limits. |
 | `stem-cycler.lv2/` | Source for the Stem Cycler LV2 plugin used by the Rehearsal Backing board. |
@@ -91,6 +91,10 @@ songs/
     practice.json
     tone/tone-notes.md
 ```
+
+## Pi-Stomp song labels
+
+Pi-Stomp and MOD Desktop scenes omit the artist and use the song title's uppercase initials to fit the small screen: `AYGGMW` for `Are You Gonna Go My Way` and `WICA` for `When I Come Around`. The `Practice Backing` snapshot uses the abbreviation directly; `Rehearsal Backing` snapshots use `Whole - Rehearsal - AYGGMW` and `<section> - Rehearsal - AYGGMW`.
 
 ## Notes on paths and captures
 
