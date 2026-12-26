@@ -28,12 +28,13 @@ if HERE not in sys.path:
 import guitar_pipeline as gp
 
 SONG = "Lenny Kravitz - Are You Gonna Go My Way"
+LABEL = "AYGGMW"
 BUNDLE = gp.BOARD_BUNDLE
 NAM_TARGET = gp.USER_FILES + "/" + gp.NAM_FOLDER + "/Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam"
 AUDIO_TARGET = gp.USER_FILES + "/" + gp.AUDIO_FOLDER + "/Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac"
 
 
-def _song_snapshot(name=SONG, nam_target=NAM_TARGET, audio_target=AUDIO_TARGET, nam_levels=(0.0, 0.0)):
+def _song_snapshot(name=LABEL, nam_target=NAM_TARGET, audio_target=AUDIO_TARGET, nam_levels=(0.0, 0.0)):
     return {
         "name": name,
         "data": {
@@ -177,29 +178,58 @@ class FakeModUI:
         self.server.server_close()
 
 
+class SongLabelTests(unittest.TestCase):
+    def test_abbreviates_full_song_names_to_title_initials(self):
+        self.assertEqual(gp.song_label("Lenny Kravitz - Are You Gonna Go My Way"), "AYGGMW")
+        self.assertEqual(gp.song_label("Green Day - When I Come Around"), "WICA")
+
+    def test_abbreviates_bare_titles_and_keeps_contractions_together(self):
+        self.assertEqual(gp.song_label("Are You Gonna Go My Way"), "AYGGMW")
+        self.assertEqual(gp.song_label("When I Come Around"), "WICA")
+        self.assertEqual(gp.song_label("Queen - Don't Stop Me Now"), "DSMN")
+        self.assertEqual(gp.song_label("What's My Age Again?"), "WMAA")
+
+    def test_rejects_a_title_with_no_letters_or_digits(self):
+        with self.assertRaises(gp.PipelineError):
+            gp.song_label("---")
+
+
 class RemoveDefaultSnapshotTests(unittest.TestCase):
     def setUp(self):
         self.opener = gp._opener()
 
     def test_removes_default_then_reselects_song_at_shifted_index(self):
-        fake = FakeModUI(["Default", SONG], current=1)
+        fake = FakeModUI(["Default", LABEL], current=1)
         self.addCleanup(fake.close)
-        result = gp._remove_default_snapshot(fake.base, SONG, self.opener)
+        result = gp._remove_default_snapshot(fake.base, LABEL, self.opener)
         self.assertTrue(result["removed"])
         self.assertEqual(result["removed_index"], 0)
+        self.assertEqual(result["removed_names"], ["Default"])
         self.assertEqual(result["song_index"], 0)
-        self.assertEqual(result["snapshot_names"], [SONG])
-        self.assertEqual(fake.snapshots, [SONG])
+        self.assertEqual(result["snapshot_names"], [LABEL])
+        self.assertEqual(fake.snapshots, [LABEL])
         self.assertEqual(fake.requests, [("load", 1), ("remove", 0), ("load", 0)])
         self.assertEqual(fake.current, 0)
 
-    def test_noop_when_board_has_no_default(self):
-        fake = FakeModUI([SONG], current=0)
+    def test_removes_stale_legacy_song_snapshot_and_default(self):
+        fake = FakeModUI(["Default", SONG, LABEL], current=2)
         self.addCleanup(fake.close)
-        result = gp._remove_default_snapshot(fake.base, SONG, self.opener)
+        result = gp._remove_default_snapshot(fake.base, LABEL, self.opener, stale_names=[SONG])
+        self.assertTrue(result["removed"])
+        self.assertEqual(result["removed_indices"], [0, 1])
+        self.assertEqual(result["removed_names"], ["Default", SONG])
+        self.assertEqual(result["snapshot_names"], [LABEL])
+        self.assertEqual(fake.snapshots, [LABEL])
+        self.assertEqual(fake.requests, [("load", 2), ("remove", 1), ("remove", 0), ("load", 0)])
+        self.assertEqual(fake.current, 0)
+
+    def test_noop_when_board_has_no_default_or_stale_name(self):
+        fake = FakeModUI([LABEL], current=0)
+        self.addCleanup(fake.close)
+        result = gp._remove_default_snapshot(fake.base, LABEL, self.opener, stale_names=[SONG])
         self.assertFalse(result["removed"])
         self.assertEqual(result["song_index"], 0)
-        self.assertEqual(result["snapshot_names"], [SONG])
+        self.assertEqual(result["snapshot_names"], [LABEL])
         self.assertEqual(fake.requests, [])
         self.assertEqual(fake.current, 0)
 
@@ -207,7 +237,7 @@ class RemoveDefaultSnapshotTests(unittest.TestCase):
         fake = FakeModUI(["Default"], current=0)
         self.addCleanup(fake.close)
         with self.assertRaises(gp.PipelineError) as ctx:
-            gp._remove_default_snapshot(fake.base, SONG, self.opener)
+            gp._remove_default_snapshot(fake.base, LABEL, self.opener)
         self.assertIn("only the Default snapshot", str(ctx.exception))
         self.assertEqual(fake.snapshots, ["Default"])
 
@@ -216,24 +246,24 @@ class VerifyBundleTests(unittest.TestCase):
     def setUp(self):
         self.opener = gp._opener()
 
-    def _verify(self, snapshots, current, base_levels=None, expected_raises=None):
+    def _verify(self, snapshots, current, base_levels=None, expected_raises=None, stale_names=()):
         fake = FakeModUI([], 0, bundle=_bundle_tar(snapshots, current))
         self.addCleanup(fake.close)
         if expected_raises is not None:
             with self.assertRaises(gp.PipelineError) as ctx:
-                gp._verify_bundle(fake.base, BUNDLE, SONG, NAM_TARGET, AUDIO_TARGET, self.opener,
-                                  base_levels=base_levels)
+                gp._verify_bundle(fake.base, BUNDLE, LABEL, NAM_TARGET, AUDIO_TARGET, self.opener,
+                                  base_levels=base_levels, stale_names=stale_names)
             self.assertIn(expected_raises, str(ctx.exception))
             return None
-        return gp._verify_bundle(fake.base, BUNDLE, SONG, NAM_TARGET, AUDIO_TARGET, self.opener,
-                                 base_levels=base_levels)
+        return gp._verify_bundle(fake.base, BUNDLE, LABEL, NAM_TARGET, AUDIO_TARGET, self.opener,
+                                 base_levels=base_levels, stale_names=stale_names)
 
     def test_accepts_practice_board_without_default(self):
         verified = self._verify([_song_snapshot()], current=0,
                                 base_levels={"input_level": 0.0, "output_level": 0.0})
         self.assertEqual(verified["snapshot_index"], 0)
         self.assertEqual(verified["current_snapshot"], 0)
-        self.assertEqual(verified["snapshot_names"], [SONG])
+        self.assertEqual(verified["snapshot_names"], [LABEL])
         self.assertEqual(verified["snapshot_count"], 1)
         self.assertEqual(verified["nam_levels"], {"input_level": 0.0, "output_level": 0.0})
 
@@ -245,6 +275,10 @@ class VerifyBundleTests(unittest.TestCase):
     def test_rejects_bundle_still_holding_default(self):
         self._verify([_default_snapshot(), _song_snapshot()], current=1,
                      expected_raises="Default snapshot")
+
+    def test_rejects_stale_full_song_name_snapshot(self):
+        self._verify([_song_snapshot(), _song_snapshot(name=SONG)], current=0,
+                     expected_raises="old song snapshot", stale_names=[SONG])
 
     def test_rejects_current_snapshot_not_song(self):
         self._verify([_song_snapshot()], current=1, expected_raises="current snapshot")
@@ -264,17 +298,17 @@ class DesktopSnapshotTests(unittest.TestCase):
         with open(self.audio_target, "w", encoding="utf-8") as fh:
             fh.write("flac")
 
-    def test_rewrite_drops_default_and_uses_its_nam_levels(self):
+    def test_rewrite_drops_default_and_renames_legacy_song_snapshot(self):
         doc = {"current": 1, "snapshots": [
             _default_snapshot(nam_levels=(2.5, -1.5)),
             _song_snapshot(name=SONG, nam_target=gp.USER_FILES + "/" + gp.NAM_FOLDER + "/old.nam",
                            audio_target=gp.USER_FILES + "/" + gp.AUDIO_FOLDER + "/old.flac"),
         ]}
         info = gp._rewrite_desktop_snapshots(doc, SONG, self.user_files, self.nam_target, self.audio_target)
-        self.assertEqual([s["name"] for s in doc["snapshots"]], [SONG])
+        self.assertEqual([s["name"] for s in doc["snapshots"]], [LABEL])
         self.assertEqual(doc["current"], 0)
         self.assertEqual(info["snapshot_index"], 0)
-        self.assertEqual(info["snapshot_names"], [SONG])
+        self.assertEqual(info["snapshot_names"], [LABEL])
         self.assertFalse(info["created_snapshot"])
         self.assertEqual(info["nam_levels"], {"input_level": 2.5, "output_level": -1.5})
         song = doc["snapshots"][0]
@@ -290,7 +324,7 @@ class DesktopSnapshotTests(unittest.TestCase):
     def test_rewrite_accepts_board_without_default(self):
         doc = {"current": 0, "snapshots": [_song_snapshot(nam_levels=(1.0, 0.5))]}
         info = gp._rewrite_desktop_snapshots(doc, SONG, self.user_files, self.nam_target, self.audio_target)
-        self.assertEqual([s["name"] for s in doc["snapshots"]], [SONG])
+        self.assertEqual([s["name"] for s in doc["snapshots"]], [LABEL])
         self.assertEqual(doc["current"], 0)
         self.assertEqual(info["snapshot_index"], 0)
         self.assertFalse(info["created_snapshot"])
@@ -299,7 +333,7 @@ class DesktopSnapshotTests(unittest.TestCase):
     def test_rewrite_creates_song_from_default_and_drops_default(self):
         doc = {"current": 0, "snapshots": [_default_snapshot(nam_levels=(1.5, -0.5))]}
         info = gp._rewrite_desktop_snapshots(doc, SONG, self.user_files, self.nam_target, self.audio_target)
-        self.assertEqual([s["name"] for s in doc["snapshots"]], [SONG])
+        self.assertEqual([s["name"] for s in doc["snapshots"]], [LABEL])
         self.assertEqual(doc["current"], 0)
         self.assertTrue(info["created_snapshot"])
         self.assertEqual(info["snapshot_index"], 0)
@@ -339,7 +373,8 @@ class DesktopSnapshotTests(unittest.TestCase):
         info = gp._rewrite_desktop_snapshots(doc, SONG, self.user_files, self.nam_target, self.audio_target)
         bundle_dir = self._staged_bundle(doc)
         verified = gp._verify_desktop_bundle(bundle_dir, SONG, self.nam_target, self.audio_target, info)
-        self.assertEqual(verified["snapshot_names"], [SONG])
+        self.assertEqual(verified["snapshot_names"], [LABEL])
+        self.assertEqual(verified["snapshot_name"], LABEL)
         self.assertEqual(verified["snapshot_index"], 0)
         self.assertEqual(verified["current_snapshot"], 0)
         self.assertEqual(verified["nam_ports"], {"input_level": 2.5, "output_level": -1.5, "quality_scale": 1.0})

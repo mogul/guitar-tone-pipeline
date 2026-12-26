@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Look up a song's rig on ToneAdapt, search Tone3000 captures, add a song folder,
-and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.29.0.
+and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.30.0.
 
 Stdlib only so it runs with the Python already on the Windows PC. No account is
 used: ToneAdapt community pages and Tone3000's public capture endpoints answer
@@ -248,6 +248,33 @@ def clean_name(text):
     return re.sub(r'[\\/:*?"<>|]+', "-", text).strip().rstrip(".")
 
 
+def song_label(song_title):
+    """Abbreviate a song for the Pi-Stomp's small screen.
+
+    Accepts "Artist - Title" or a bare title, ignores the artist part and
+    returns the uppercase initials of the title's words, for example
+    "Lenny Kravitz - Are You Gonna Go My Way" -> "AYGGMW".
+    """
+    text = (song_title or "").strip()
+    if " - " in text:
+        text = text.split(" - ", 1)[1].strip()
+    words = re.findall(r"[^\W_]+(?:'[^\W_]+)?", text)
+    label = "".join(word[0].upper() for word in words)
+    if not label:
+        raise PipelineError("cannot abbreviate song title %r" % song_title)
+    return label
+
+
+def _legacy_song_labels(song_title):
+    # Snapshot names saved before the abbreviation change carry the full
+    # "Artist - Title" folder name or the bare title.
+    text = (song_title or "").strip()
+    labels = {clean_name(text)}
+    if " - " in text:
+        labels.add(clean_name(text.split(" - ", 1)[1].strip()))
+    return labels
+
+
 def download_model(tone_id, model_id, dest_dir, filename):
     row = t3k_query("models", {"select": "id,name,model_url,architecture_version,tone_id", "id": "eq.%s" % model_id})
     if not row:
@@ -333,7 +360,7 @@ def add_song(artist_title, toneadapt_url, picks, alts, songs_dir):
     with open(os.path.join(tone_dir, "tone-notes.md"), "w", encoding="utf-8") as f:
         f.write("\n".join(notes))
     with open(os.path.join(song_dir, "pistomp.txt"), "w", encoding="utf-8") as f:
-        f.write("board=%s\nmodel=%s\n" % (artist_title, chosen[0] if chosen else ""))
+        f.write("board=%s\nmodel=%s\n" % (song_label(artist_title), chosen[0] if chosen else ""))
     print("Song folder ready: %s" % song_dir)
     for c in chosen:
         print("  chosen model: %s" % c)
@@ -2907,54 +2934,69 @@ def _read_snapshot_nam_levels(base, bundle, opener, snapshot_index=0):
     }
 
 
-def _remove_default_snapshot(base, song_title, opener):
-    """Remove the empty Default snapshot from the practice board.
+def _remove_default_snapshot(base, snapshot_name, opener, stale_names=()):
+    """Remove the empty Default snapshot and stale names for the song.
 
     Loading Default after the board loads sends the empty NAM model and
-    Audio File paths, so the board opens silent and unprocessed. The board is
-    left selecting the song snapshot at its shifted index because MOD-UI keeps
-    current_pedalboard_snapshot_id unchanged when an earlier snapshot is removed.
+    Audio File paths, so the board opens silent and unprocessed. A board
+    deployed before the song abbreviation change can also hold the song
+    snapshot under its old full name; removing it keeps one scene per song.
+    The board is left selecting the song snapshot at its shifted index because
+    MOD-UI keeps current_pedalboard_snapshot_id unchanged when an earlier
+    snapshot is removed.
     """
     snapshots = _json_request(opener, "GET", base + "/snapshot/list", timeout=20)
     by_index = {int(k): v for k, v in snapshots.items() if str(k).isdigit()}
     default_idx = next((i for i in sorted(by_index) if by_index[i] == "Default"), None)
     if default_idx is not None and len(by_index) <= 1:
         raise PipelineError("board has only the Default snapshot; cannot remove it")
-    song_matches = [i for i in sorted(by_index) if by_index[i] == song_title]
+    song_matches = [i for i in sorted(by_index) if by_index[i] == snapshot_name]
     if len(song_matches) != 1:
-        raise PipelineError("board has %d snapshots named %r before removing Default: %r" % (
-            len(song_matches), song_title, [by_index[i] for i in sorted(by_index)]))
+        raise PipelineError("board has %d snapshots named %r before cleanup: %r" % (
+            len(song_matches), snapshot_name, [by_index[i] for i in sorted(by_index)]))
     song_index = song_matches[0]
-    if default_idx is None:
-        return {"removed": False, "song_index": song_index,
+    stale = set(stale_names) - {snapshot_name}
+    to_remove = [i for i in sorted(by_index)
+                 if i != song_index and (i == default_idx or by_index[i] in stale)]
+    if not to_remove:
+        return {"removed": False, "removed_names": [], "song_index": song_index,
                 "snapshot_names": [by_index[i] for i in sorted(by_index)]}
     _json_request(opener, "GET", base + "/snapshot/load?id=%d" % song_index, timeout=30)
     time.sleep(0.6)
-    ok = _json_request(opener, "GET", base + "/snapshot/remove?id=%d" % default_idx, timeout=30)
-    if not ok:
-        raise PipelineError("snapshot/remove for Default (id %d) returned %r" % (default_idx, ok))
-    time.sleep(0.4)
-    new_index = song_index - (1 if default_idx < song_index else 0)
+    removed = []
+    # Remove from the highest index down so the stored indices of lower
+    # snapshots do not shift under the next remove call.
+    for idx in reversed(to_remove):
+        name = by_index[idx]
+        ok = _json_request(opener, "GET", base + "/snapshot/remove?id=%d" % idx, timeout=30)
+        if not ok:
+            raise PipelineError("snapshot/remove for %r (id %d) returned %r" % (name, idx, ok))
+        removed.append((idx, name))
+        time.sleep(0.4)
+    new_index = song_index - sum(1 for idx in to_remove if idx < song_index)
     _json_request(opener, "GET", base + "/snapshot/load?id=%d" % new_index, timeout=30)
     time.sleep(0.5)
     after = _json_request(opener, "GET", base + "/snapshot/list", timeout=20)
     after_names = [after[str(i)] for i in sorted(int(k) for k in after)]
-    after_song = [int(k) for k, v in after.items() if v == song_title]
-    if len(after_song) != 1 or "Default" in after_names:
+    after_song = [int(k) for k, v in after.items() if v == snapshot_name]
+    if len(after_song) != 1 or "Default" in after_names or any(n in stale for n in after_names):
         raise PipelineError("snapshot/remove left unexpected snapshots: %r" % (after_names,))
-    return {"removed": True, "removed_index": default_idx, "song_index": after_song[0],
-            "snapshot_names": after_names}
+    removed.sort()
+    return {"removed": True, "removed_index": removed[0][0],
+            "removed_indices": [idx for idx, _name in removed],
+            "removed_names": [name for _idx, name in removed],
+            "song_index": after_song[0], "snapshot_names": after_names}
 
 
-def _materialize_snapshot(base, bundle, song_title, nam_target, audio_target, base_levels, opener):
+def _materialize_snapshot(base, bundle, snapshot_name, nam_target, audio_target, base_levels, opener):
     status, _, cur = _request(opener, "GET", base + "/pedalboard/current", timeout=20)
     if cur.decode("utf-8", "replace").strip() != bundle:
         _load_board(base, bundle, opener)
     time.sleep(1.5)
     snapshots = _json_request(opener, "GET", base + "/snapshot/list", timeout=20)
-    matches = [int(idx) for idx, name in snapshots.items() if name == song_title]
+    matches = [int(idx) for idx, name in snapshots.items() if name == snapshot_name]
     if len(matches) > 1:
-        raise PipelineError("board has duplicate snapshots named %r: %s" % (song_title, matches))
+        raise PipelineError("board has duplicate snapshots named %r: %s" % (snapshot_name, matches))
     existing_idx = matches[0] if matches else None
     if existing_idx is not None:
         _json_request(opener, "GET", base + "/snapshot/load?id=%d" % existing_idx, timeout=30)
@@ -2993,9 +3035,9 @@ def _materialize_snapshot(base, bundle, song_title, nam_target, audio_target, ba
         if existing_idx is None:
             saveas = _json_request(
                 opener, "GET",
-                base + "/snapshot/saveas?title=" + urllib.parse.quote(song_title, safe=""), timeout=30,
+                base + "/snapshot/saveas?title=" + urllib.parse.quote(snapshot_name, safe=""), timeout=30,
             )
-            if not saveas.get("ok") or saveas.get("title") != song_title:
+            if not saveas.get("ok") or saveas.get("title") != snapshot_name:
                 raise PipelineError("snapshot/saveas failed or renamed title: %r" % (saveas,))
             snap_idx = int(saveas.get("id"))
         else:
@@ -3017,7 +3059,7 @@ def _materialize_snapshot(base, bundle, song_title, nam_target, audio_target, ba
         sender.close()
 
 
-def _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener, base_levels=None):
+def _verify_bundle(base, bundle, snapshot_name, nam_target, audio_target, opener, base_levels=None, stale_names=()):
     url = base + "/pedalboard/pack_bundle/?bundlepath=" + urllib.parse.quote(bundle, safe="/")
     last_error = None
     for attempt in range(5):
@@ -3049,10 +3091,10 @@ def _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener, b
         raise PipelineError("saved bundle has no main TTL naming %r" % BOARD_TITLE)
 
     snaps = snapshots_doc.get("snapshots") or []
-    matches = [i for i, s in enumerate(snaps) if s.get("name") == song_title]
+    matches = [i for i, s in enumerate(snaps) if s.get("name") == snapshot_name]
     if len(matches) != 1:
         raise PipelineError("snapshots.json has %d entries named %r (expected 1): %s" % (
-            len(matches), song_title, [s.get("name") for s in snaps]))
+            len(matches), snapshot_name, [s.get("name") for s in snaps]))
     snap_idx = matches[0]
     snap = snaps[snap_idx]
     plugin_data = snap.get("data") or {}
@@ -3087,6 +3129,10 @@ def _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener, b
         problems.append("Audio File enabled is %r, expected 0 or 1" % (got_enabled,))
     if any(s.get("name") == "Default" for s in snaps):
         problems.append("snapshots.json still has a Default snapshot")
+    stale = set(stale_names) - {snapshot_name}
+    for name in [s.get("name") for s in snaps]:
+        if name in stale:
+            problems.append("snapshots.json still has old song snapshot %r" % name)
     current_snapshot = snapshots_doc.get("current")
     if current_snapshot != snap_idx:
         problems.append("snapshots.json current snapshot is %r, expected %d" % (current_snapshot, snap_idx))
@@ -3307,6 +3353,7 @@ def cmd_section(args):
         backing_path, _ = _resolve_backing(args, song_dir, state)
         audio_target = USER_FILES + "/" + AUDIO_FOLDER + "/" + os.path.basename(backing_path)
     song_title = os.path.basename(song_dir)
+    snapshot_name = song_label(song_title)
     base, _, _ = _pistomp_hosts(args)
     opener = _opener()
     dry = bool(getattr(args, "dry_run", False))
@@ -3325,7 +3372,7 @@ def cmd_section(args):
             raise PipelineError("dry-run needs %r loaded with Audio File Plus length output; run without --dry-run first" % song_title)
         pct_start = _section_percent(start_seconds, length_now, start_info["name"])
         pct_loop_end = _section_percent(end_seconds, length_now, end_info["name"]) if loop else 100.0
-        print("dry-run: would load %s snapshot %r: %s" % (BOARD_TITLE, song_title, need_snapshot))
+        print("dry-run: would load %s snapshot %r: %s" % (BOARD_TITLE, snapshot_name, need_snapshot))
         print("dry-run: would set host_sync 0, loop_mode 1, keep_loop_on_track %d, loop_start %s%%, loop_end %s%%, seek %s%%" % (
             int(keep_loop), 0.0 if not loop else pct_start, pct_loop_end, pct_start))
         return {"dry_run": True, "song": song_title, "length": length_now,
@@ -3340,9 +3387,11 @@ def cmd_section(args):
     if need_snapshot:
         snapshots = _json_request(opener, "GET", base + "/snapshot/list", timeout=20)
         names = {name: int(idx) for idx, name in snapshots.items()}
-        snap_name = song_title if song_title in names else getattr(args, "song", "")
+        legacy_names = _legacy_song_labels(song_title)
+        snap_name = next((name for name in [snapshot_name, song_title] + sorted(legacy_names)
+                          if name in names), getattr(args, "song", ""))
         if snap_name not in names:
-            raise PipelineError("Practice Backing has no snapshot named %r: %r" % (song_title, snapshots))
+            raise PipelineError("Practice Backing has no snapshot named %r: %r" % (snapshot_name, snapshots))
         ok = _json_request(opener, "GET", base + "/snapshot/load?id=%d" % names[snap_name], timeout=30)
         if ok is False:
             raise PipelineError("MOD-UI refused to load snapshot %r" % snap_name)
@@ -3718,6 +3767,8 @@ def _snapshot_set_param(plugin, uri, value):
 
 
 def _rewrite_desktop_snapshots(doc, song_title, user_files, nam_target, audio_target):
+    snapshot_name = song_label(song_title)
+    legacy_names = _legacy_song_labels(song_title) - {snapshot_name}
     snaps = doc.get("snapshots")
     if not isinstance(snaps, list) or not snaps:
         raise PipelineError("bundle snapshots.json has no snapshots list")
@@ -3732,16 +3783,25 @@ def _rewrite_desktop_snapshots(doc, song_title, user_files, nam_target, audio_ta
         return os.path.normpath(os.path.join(user_files, *rel_parts))
 
     created = False
-    song_snap = next((s for s in snaps if s.get("name") == song_title), None)
+    song_snap = next((s for s in snaps if s.get("name") == snapshot_name), None)
     if song_snap is None:
-        song_snap = copy.deepcopy(base_snap)
-        song_snap["name"] = song_title
-        snaps.append(song_snap)
-        created = True
+        legacy_matches = [s for s in snaps if s.get("name") in legacy_names]
+        if len(legacy_matches) > 1:
+            raise PipelineError("bundle snapshots.json has old song snapshots %r" % (
+                [s.get("name") for s in legacy_matches],))
+        if legacy_matches:
+            song_snap = legacy_matches[0]
+            song_snap["name"] = snapshot_name
+        else:
+            song_snap = copy.deepcopy(base_snap)
+            song_snap["name"] = snapshot_name
+            snaps.append(song_snap)
+            created = True
     snaps[:] = [s for s in snaps if s.get("name") != "Default"]
-    matches = [i for i, s in enumerate(snaps) if s.get("name") == song_title]
+    snaps[:] = [s for s in snaps if s is song_snap or s.get("name") not in legacy_names]
+    matches = [i for i, s in enumerate(snaps) if s.get("name") == snapshot_name]
     if len(matches) != 1:
-        raise PipelineError("bundle snapshots.json has %d snapshots named %r" % (len(matches), song_title))
+        raise PipelineError("bundle snapshots.json has %d snapshots named %r" % (len(matches), snapshot_name))
     song_index = matches[0]
     doc["current"] = song_index
 
@@ -3753,7 +3813,7 @@ def _rewrite_desktop_snapshots(doc, song_title, user_files, nam_target, audio_ta
             old, _ = _snapshot_param(plugin, uri)
             if old.startswith(prefix):
                 _snapshot_set_param(plugin, uri, win_from_old(old))
-        if name == song_title:
+        if name == snapshot_name:
             _snapshot_set_param(nam, NAM_MODEL_PARAM, os.path.normpath(nam_target))
             nam["bypassed"] = False
             nam_ports = nam.setdefault("ports", {})
@@ -3826,6 +3886,7 @@ def _write_desktop_bundle(files, target_dir):
 
 
 def _verify_desktop_bundle(bundle_dir, song_title, nam_target, audio_target, expected):
+    snapshot_name = song_label(song_title)
     problems = []
     ttl = None
     ttl_name = None
@@ -3874,9 +3935,9 @@ def _verify_desktop_bundle(bundle_dir, song_title, nam_target, audio_target, exp
     names = [s.get("name") for s in snaps]
     if names != expected["snapshot_names"]:
         problems.append("snapshot names are %r, expected %r" % (names, expected["snapshot_names"]))
-    matches = [i for i, s in enumerate(snaps) if s.get("name") == song_title]
+    matches = [i for i, s in enumerate(snaps) if s.get("name") == snapshot_name]
     if len(matches) != 1:
-        raise PipelineError("staged snapshots.json has %d snapshots named %r" % (len(matches), song_title))
+        raise PipelineError("staged snapshots.json has %d snapshots named %r" % (len(matches), snapshot_name))
     snap_idx = matches[0]
     if snap_idx != expected["snapshot_index"]:
         problems.append("snapshot index is %d, expected %d" % (snap_idx, expected["snapshot_index"]))
@@ -3930,7 +3991,7 @@ def _verify_desktop_bundle(bundle_dir, song_title, nam_target, audio_target, exp
         "ttl_name": ttl_name,
         "snapshot_index": snap_idx,
         "current_snapshot": current_snapshot,
-        "snapshot_name": song_title,
+        "snapshot_name": snapshot_name,
         "snapshot_names": names,
         "nam_path": nam_path,
         "audiofile_path": audio_path,
@@ -4028,6 +4089,7 @@ def _load_desktop_board(desktop_url, bundle_dir, opener):
 
 
 def _verify_desktop_live(desktop_url, pedalboards_dir, target_bundle, song_title, nam_target, audio_target):
+    snapshot_name = song_label(song_title)
     opener = _opener()
     try:
         boards = _json_request(opener, "GET", desktop_url + "/pedalboard/list", timeout=4)
@@ -4059,15 +4121,15 @@ def _verify_desktop_live(desktop_url, pedalboards_dir, target_bundle, song_title
     deadline = time.time() + 10
     while time.time() < deadline:
         snapshots = _json_request(opener, "GET", desktop_url + "/snapshot/list", timeout=10)
-        if isinstance(snapshots, dict) and song_title in snapshots.values():
+        if isinstance(snapshots, dict) and snapshot_name in snapshots.values():
             break
         time.sleep(0.4)
     else:
         raise PipelineError("MOD Desktop snapshot list after loading %r is %r" % (BOARD_TITLE, snapshots))
     snap_by_name = {v: int(k) for k, v in snapshots.items()}
-    if song_title not in snap_by_name:
-        raise PipelineError("MOD Desktop has no snapshot named %r: %r" % (song_title, snapshots))
-    song_index = snap_by_name[song_title]
+    if snapshot_name not in snap_by_name:
+        raise PipelineError("MOD Desktop has no snapshot named %r: %r" % (snapshot_name, snapshots))
+    song_index = snap_by_name[snapshot_name]
     default_index = snap_by_name.get("Default")
 
     host, port = _desktop_host_port(desktop_url)
@@ -4102,9 +4164,9 @@ def _verify_desktop_live(desktop_url, pedalboards_dir, target_bundle, song_title
     finally:
         ws.close()
     if snapshot_load is False:
-        raise PipelineError("MOD Desktop refused snapshot/load for %r (id %d)" % (song_title, song_index))
+        raise PipelineError("MOD Desktop refused snapshot/load for %r (id %d)" % (snapshot_name, song_index))
     if not nam_echo:
-        raise PipelineError("loading snapshot %r gave no non-empty NAM patch_set echo" % song_title)
+        raise PipelineError("loading snapshot %r gave no non-empty NAM patch_set echo" % snapshot_name)
     # Audio File reports its loaded file's length and channel count as monitored
     # outputs. The plugin only pushes changes while a file loads, so read the live
     # mod-ui plugin state through a fresh websocket after the snapshot is active.
@@ -4128,7 +4190,7 @@ def _verify_desktop_live(desktop_url, pedalboards_dir, target_bundle, song_title
     channels = int(round(float(outputs.get("num_channels", 0.0))))
     if length <= 0 or channels <= 0:
         raise PipelineError(
-            "loading snapshot %r gave Audio File length %s and num_channels %s" % (song_title, length, channels))
+            "loading snapshot %r gave Audio File length %s and num_channels %s" % (snapshot_name, length, channels))
     return {
         "available": True,
         "url": desktop_url,
@@ -4136,7 +4198,7 @@ def _verify_desktop_live(desktop_url, pedalboards_dir, target_bundle, song_title
         "board_broken": bool(board.get("broken")),
         "board_bundle": board.get("bundle"),
         "snapshot_index": song_index,
-        "snapshot_name": song_title,
+        "snapshot_name": snapshot_name,
         "snapshot_load": True,
         "nam_patch_echo": nam_echo,
         "audio_patch_echo": audio_echo,
@@ -4199,6 +4261,7 @@ def cmd_desktop(args):
     nam_path = _resolve_nam(args, song_dir, state)
     backing_path, backing_key = _resolve_backing(args, song_dir, state)
     song_title = args.song
+    snapshot_name = song_label(song_title)
     nam_name = os.path.basename(nam_path)
     backing_name = os.path.basename(backing_path)
     nam_target = os.path.normpath(os.path.join(paths["user_files"], NAM_FOLDER, nam_name))
@@ -4248,7 +4311,7 @@ def cmd_desktop(args):
             if not bundle_unchanged:
                 _write_desktop_bundle(source_files, target_bundle)
             print("Desktop bundle %s: %s (snapshot %r index %d, sha256 %s)" % (
-                bundle_action, target_bundle, song_title, snapshot_info["snapshot_index"], bundle_sha))
+                bundle_action, target_bundle, snapshot_name, snapshot_info["snapshot_index"], bundle_sha))
         else:
             nam_action = "skip" if (os.path.isfile(nam_target) and os.path.getsize(nam_target) == os.path.getsize(nam_path)) else "copy"
             audio_action = "skip" if (os.path.isfile(audio_target) and os.path.getsize(audio_target) == os.path.getsize(backing_path)) else "copy"
@@ -4258,7 +4321,7 @@ def cmd_desktop(args):
                 audio_action, backing_name, audio_target, os.path.getsize(backing_path)))
             print("dry-run: would %s %s from %s; snapshots %r; song snapshot %r index %d%s" % (
                 {"unchanged": "leave unchanged", "replaced": "replace", "written": "write"}[bundle_action],
-                target_bundle, source_desc, snapshot_info["snapshot_names"], song_title,
+                target_bundle, source_desc, snapshot_info["snapshot_names"], snapshot_name,
                 snapshot_info["snapshot_index"], " (new)" if snapshot_info["created_snapshot"] else ""))
             print("dry-run: would verify snapshots.json, both staged paths, the five connections and TTL title")
             live_probe = None
@@ -4276,7 +4339,7 @@ def cmd_desktop(args):
         verified = _verify_desktop_bundle(
             target_bundle, song_title, nam_target, audio_target, snapshot_info)
         print("Verified snapshots.json: %r index %d; NAM=%s; Audio=%s" % (
-            song_title, verified["snapshot_index"], verified["nam_path"], verified["audiofile_path"]))
+            snapshot_name, verified["snapshot_index"], verified["nam_path"], verified["audiofile_path"]))
         print("Verified Audio File: bypassed=%s Enabled=%s Volume=%s Host Sync=%s Loop Mode=%s; NAM Input=%s Output=%s Quality=%s" % (
             verified["audio_bypassed"], verified["audio_ports"]["enabled"], verified["audio_ports"]["volume"],
             verified["audio_ports"]["host_sync"], verified["audio_ports"]["loop_mode"],
@@ -4290,7 +4353,7 @@ def cmd_desktop(args):
             target_bundle, song_title, nam_target, audio_target)
         if live.get("available"):
             print("MOD Desktop at %s lists %r unbroken; snapshot %r index %d loaded" % (
-                live["url"], BOARD_TITLE, song_title, live["snapshot_index"]))
+                live["url"], BOARD_TITLE, snapshot_name, live["snapshot_index"]))
             print("Live NAM patch_set echo: %s" % live["nam_patch_echo"])
             print("Live Audio File output: length %.2f s, %d channels" % (
                 live["audio_length"], live["audio_channels"]))
@@ -4327,7 +4390,7 @@ def cmd_desktop(args):
             },
         },
         "snapshot_index": verified["snapshot_index"],
-        "snapshot_name": song_title,
+        "snapshot_name": snapshot_name,
         "sizes": {
             "nam": nam_copy["bytes"],
             "backing": audio_copy["bytes"],
@@ -4371,6 +4434,8 @@ def cmd_deploy(args):
     nam_target = USER_FILES + "/" + NAM_FOLDER + "/" + nam_name
     audio_target = USER_FILES + "/" + AUDIO_FOLDER + "/" + backing_name
     song_title = getattr(args, "song")
+    snapshot_name = song_label(song_title)
+    stale_snapshot_names = sorted(_legacy_song_labels(song_title) - {snapshot_name})
     status, _, cur = _request(opener, "GET", base + "/pedalboard/current", timeout=20)
     current_before = cur.decode("utf-8", "replace").strip()
 
@@ -4381,7 +4446,7 @@ def cmd_deploy(args):
             action = "skip" if st == 200 and rsize == size else "upload"
             print("dry-run: would %s %s to %s (%d bytes)" % (action, fname, folder, size))
         print("dry-run: would load %s, set snapshot %r to NAM %s and Audio File %s, Enabled 0, Volume 100, Host Sync 0"
-              % (bundle, song_title, nam_target, audio_target))
+              % (bundle, snapshot_name, nam_target, audio_target))
         print("dry-run: would save bundle, verify snapshots.json/TTL, save a fresh backup, and restore current board %s"
               % (current_before or "(none)"))
         return
@@ -4393,14 +4458,15 @@ def cmd_deploy(args):
     print("Audio backing %s: %s -> %s" % (backing_name, uploads["backing"][0], audio_target))
 
     base_levels = _read_base_nam_levels(base, bundle, opener)
-    live = _materialize_snapshot(base, bundle, song_title, nam_target, audio_target, base_levels, opener)
+    live = _materialize_snapshot(base, bundle, snapshot_name, nam_target, audio_target, base_levels, opener)
     print("Snapshot %r index %d (%s)" % (
-        song_title, live["snapshot_index"], "updated existing" if live["updated_existing"] else "created"))
+        snapshot_name, live["snapshot_index"], "updated existing" if live["updated_existing"] else "created"))
     print("Bound footswitch D via MIDI learn: %s" % live["midi_learn"])
-    removed = _remove_default_snapshot(base, song_title, opener)
+    removed = _remove_default_snapshot(base, snapshot_name, opener, stale_names=stale_snapshot_names)
     if removed["removed"]:
-        print("Removed Default snapshot %d; snapshot %r is now index %d" % (
-            removed["removed_index"], song_title, removed["song_index"]))
+        print("Removed snapshots %s; snapshot %r is now index %d" % (
+            ", ".join(repr(name) for name in removed["removed_names"]),
+            snapshot_name, removed["song_index"]))
     live["snapshot_index"] = removed["song_index"]
 
     save_data = urllib.parse.urlencode({"title": BOARD_TITLE, "asNew": "0"}).encode("utf-8")
@@ -4422,15 +4488,15 @@ def cmd_deploy(args):
         raise PipelineError("pedalboard/save saved %r instead of %r" % (saved.get("bundlepath"), bundle))
     print("Saved board %r: %s" % (BOARD_TITLE, saved.get("bundlepath")))
 
-    verified = _verify_bundle(base, bundle, song_title, nam_target, audio_target, opener,
-                              base_levels=base_levels)
+    verified = _verify_bundle(base, bundle, snapshot_name, nam_target, audio_target, opener,
+                              base_levels=base_levels, stale_names=stale_snapshot_names)
     if live.get("audio_outputs", {}).get("length", 0) <= 0:
         print("Note: Audio File live length output was not observed; path acceptance came from MOD-UI patch_set feedback.")
     else:
         print("Audio File live output: length %.2f s, %d channels" % (
             live["audio_outputs"].get("length", 0.0), int(live["audio_outputs"].get("num_channels", 0))))
     print("Verified snapshots.json: snapshot %r id %d; NAM path=%s; Audio path=%s" % (
-        song_title, verified["snapshot_index"], verified["nam_path"], verified["audio_path"]))
+        snapshot_name, verified["snapshot_index"], verified["nam_path"], verified["audio_path"]))
     print("Verified Audio File: Enabled=%s Volume=%s Host Sync=%s Loop Mode=%s; NAM levels Input=%s Output=%s" % (
         verified["audio_ports"]["enabled"], verified["audio_ports"]["volume"],
         verified["audio_ports"]["host_sync"], verified["audio_ports"]["loop_mode"],
@@ -4457,7 +4523,7 @@ def cmd_deploy(args):
     state["deploy"] = {
         "board": BOARD_TITLE,
         "bundle": bundle,
-        "snapshot_name": song_title,
+        "snapshot_name": snapshot_name,
         "snapshot_index": verified["snapshot_index"],
         "nam_file": nam_name,
         "nam_target": nam_target,
@@ -4784,9 +4850,9 @@ def _rehearsal_set_key(section):
 
 def _rehearsal_snapshot_name(song_title, section_name=None):
     # Section first so the MOD-UI Snapshots menu and the Pi-Stomp title bar
-    # lead with the section name; the song title is clipped on the LCD.
+    # lead with the section name; the abbreviated song title fits the LCD.
     label = clean_name(section_name) if section_name else "Whole"
-    return label + " - " + REHEARSAL_SNAPSHOT_PREFIX + clean_name(song_title)
+    return label + " - " + REHEARSAL_SNAPSHOT_PREFIX + song_label(song_title)
 
 
 def _rehearsal_file_base(song_title, section_name=None):
@@ -5561,7 +5627,8 @@ def _settle_rehearsal_player_settings(base, sender, observer, entry, cv_mode,
             ports = player.get("ports") or {}
             value = outputs.get("length")
             last[name] = {"length": value, "loop_start": ports.get("loop_start"),
-                          "loop_end": ports.get("loop_end"), "volume": ports.get("volume")}
+                          "loop_end": ports.get("loop_end"), "volume": ports.get("volume"),
+                          "seek": ports.get("seek")}
             if value is None or float(value) <= 0:
                 lengths_ok = False
             else:
@@ -5575,6 +5642,11 @@ def _settle_rehearsal_player_settings(base, sender, observer, entry, cv_mode,
                 if abs(float(ports.get("loop_end")) - expected_end) > 0.0005:
                     params_ok = False
                 if abs(float(ports.get("volume")) - 100.0) > 0.6:
+                    params_ok = False
+                # Audio File Plus resets Seek to 0 when a newly loaded file
+                # finishes decoding; a snapshot saved after that reset would
+                # open at the start instead of the loop entry point.
+                if ports.get("seek") is None or abs(float(ports.get("seek")) - 100.0) > 0.6:
                     params_ok = False
             except (TypeError, ValueError):
                 params_ok = False
@@ -5652,11 +5724,15 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
             present_expected, expected_titles))
     songs = {entry.get("song") for entry in expected_sets if entry.get("song")}
     for song in songs:
-        old_whole = REHEARSAL_SNAPSHOT_PREFIX + clean_name(song)
-        old_prefix = old_whole + " - "
-        for name in names_in_order:
-            if name == old_whole or (name and name.startswith(old_prefix)):
-                problems.append("bundle still has old-format snapshot %r" % name)
+        current_label = clean_name(song_label(song))
+        legacy_labels = _legacy_song_labels(song) - {current_label}
+        for label in sorted(legacy_labels):
+            old_whole = REHEARSAL_SNAPSHOT_PREFIX + label
+            old_suffix = " - " + old_whole
+            for name in names_in_order:
+                if name and (name == old_whole or name.startswith(old_whole + " - ")
+                             or name.endswith(old_suffix)):
+                    problems.append("bundle still has old-format snapshot %r" % name)
     tags_expected = {int(entry["tag"]) for entry in expected_sets if entry.get("tag") is not None}
     if len(tags_expected) > 1:
         problems.append("expected one per-song tag shared by all snapshots, got %r" % sorted(tags_expected))
@@ -5881,10 +5957,15 @@ def _settle_snapshot_zero_after_load(base, owner, cv_mode):
 
 
 def _rehearsal_song_snapshot(name, song_title):
-    clean = clean_name(song_title)
-    old_whole = REHEARSAL_SNAPSHOT_PREFIX + clean
-    new_suffix = " - " + REHEARSAL_SNAPSHOT_PREFIX + clean
-    return name == old_whole or name.startswith(old_whole + " - ") or name.endswith(new_suffix)
+    if not name:
+        return False
+    labels = set(_legacy_song_labels(song_title)) | {clean_name(song_label(song_title))}
+    for label in labels:
+        old_whole = REHEARSAL_SNAPSHOT_PREFIX + label
+        new_suffix = " - " + REHEARSAL_SNAPSHOT_PREFIX + label
+        if name == old_whole or name.startswith(old_whole + " - ") or name.endswith(new_suffix):
+            return True
+    return False
 
 
 def _snapshot_list(base, opener):
@@ -5948,8 +6029,9 @@ def _choose_rehearsal_song_tag(rehearsal, song_title, snapshot_tag_by_name, exis
         return song_tag
     candidates = [(name, tag) for name, tag in snapshot_tag_by_name.items()
                   if _rehearsal_song_snapshot(name, song_title)]
-    whole_names = {_rehearsal_snapshot_name(song_title),
-                   REHEARSAL_SNAPSHOT_PREFIX + clean_name(song_title)}
+    whole_names = {_rehearsal_snapshot_name(song_title)}
+    for label in _legacy_song_labels(song_title):
+        whole_names.add(REHEARSAL_SNAPSHOT_PREFIX + label)
     if candidates:
         return next((tag for name, tag in candidates if name in whole_names), candidates[0][1])
     return _allocate_cycler_tag(state, set(existing_tags))

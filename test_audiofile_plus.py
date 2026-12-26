@@ -25,6 +25,7 @@ if HERE not in sys.path:
 import guitar_pipeline as gp
 
 SONG = "Lenny Kravitz - Are You Gonna Go My Way"
+SNAPSHOT = "AYGGMW"
 SONG_DIR = os.path.join(gp.DEFAULT_SONGS_DIR, gp.clean_name(SONG))
 AUDIOFILE_PLUS_URI = "urn:danmigdev:audiofile-plus"
 TRACK_LENGTH = 215.353012
@@ -135,8 +136,8 @@ class AudioFilePlusPiStompTests(unittest.TestCase):
         time.sleep(0.8)
         snapshots = gp._json_request(self.opener, "GET", self.base + "/snapshot/list", timeout=20)
         snap_ids = {name: int(idx) for idx, name in snapshots.items()}
-        self.assertIn(gp.clean_name(SONG), snap_ids)
-        ok = gp._json_request(self.opener, "GET", self.base + "/snapshot/load?id=%d" % snap_ids[gp.clean_name(SONG)], timeout=30)
+        self.assertIn(SNAPSHOT, snap_ids)
+        ok = gp._json_request(self.opener, "GET", self.base + "/snapshot/load?id=%d" % snap_ids[SNAPSHOT], timeout=30)
         self.assertIsNot(ok, False)
         time.sleep(0.5)
 
