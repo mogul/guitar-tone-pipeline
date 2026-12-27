@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Look up a song's rig on ToneAdapt, search Tone3000 captures, add a song folder,
-and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.31.0.
+and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.32.0.
 
 Stdlib only so it runs with the Python already on the Windows PC. No account is
 used: ToneAdapt community pages and Tone3000's public capture endpoints answer
@@ -17,8 +17,8 @@ Commands:
   sections "<Artist - Title>" [--table sections.txt | --from-sheet | --from-stemdeck]
                                               Map a measure table or Sheet map onto StemDeck
                                               bar boundaries, or read sections back.
-  sync                                        Read the Sheet Cover and sync new songs and
-                                              changed section maps with no arguments.
+  sync                                        Read the Sheet Cover, import new songs, refresh
+                                              changed section maps and deploy missing Pi-Stomp stages.
   backing "<Artist - Title>" [--omit STEM ...] [--format flac|mp3]
                                               Export a no-guitar backing track.
   deploy "<Artist - Title>" [--nam FILE] [--backing FILE]
@@ -2177,6 +2177,144 @@ def _write_readback_to_sheet(client, cover_tab, cover_values, row_pairs):
             client.update_values(cell, [[tab_title]])
 
 
+def _sync_sections_signature(song_dir):
+    try:
+        sections = _rehearsal_sections_ordered(
+            _read_sections_doc(os.path.join(song_dir, "sections.json")))
+    except PipelineError:
+        return None
+    return [(entry["name"], entry["start"], entry["end"]) for entry in sections]
+
+
+def _sync_song_stage_gaps(song_dir, song_title, state, sections_changed=False):
+    """Return the Pi-Stomp stages a Sheet-synced song still lacks or has stale."""
+    gaps = {}
+    job_id = state.get("job_id") or ""
+    backing_path = backing_key = None
+    try:
+        backing_path, backing_key = _resolve_backing(argparse.Namespace(backing=None), song_dir, state)
+    except PipelineError as e:
+        gaps["backing"] = str(e)
+    else:
+        entry = (state.get("backing") or {}).get(backing_key) or {}
+        if job_id and entry.get("job_id") and entry.get("job_id") != job_id:
+            gaps["backing"] = "recorded backing is from job %s, not %s" % (entry.get("job_id"), job_id)
+            backing_path = backing_key = None
+    nam_path = None
+    nam_gap = None
+    try:
+        nam_path = _resolve_nam(argparse.Namespace(nam=None), song_dir, state)
+    except PipelineError as e:
+        nam_gap = str(e)
+    label = song_label(song_title)
+    deploy = state.get("deploy") if isinstance(state.get("deploy"), dict) else {}
+    deploy_reason = None
+    if "backing" in gaps:
+        deploy_reason = "backing is not exported yet"
+    elif nam_gap:
+        deploy_reason = nam_gap
+    elif not deploy:
+        deploy_reason = "no Practice Backing deploy recorded"
+    elif deploy.get("board") != BOARD_TITLE or not deploy.get("verification"):
+        deploy_reason = "recorded deploy is incomplete or on another board"
+    elif deploy.get("snapshot_name") != label:
+        deploy_reason = "snapshot %r is not %r" % (deploy.get("snapshot_name"), label)
+    elif deploy.get("backing_key") != backing_key or deploy.get("backing_file") != os.path.basename(backing_path):
+        deploy_reason = "recorded deploy uses another backing"
+    elif deploy.get("nam_file") != os.path.basename(nam_path):
+        deploy_reason = "recorded deploy uses another NAM capture"
+    if deploy_reason:
+        gaps["deploy"] = deploy_reason
+    rehearsal = state.get("rehearsal") if isinstance(state.get("rehearsal"), dict) else {}
+    rdeploy = rehearsal.get("deploy") if isinstance(rehearsal.get("deploy"), dict) else {}
+    sets = rehearsal.get("sets") if isinstance(rehearsal.get("sets"), dict) else {}
+    sections_path = os.path.join(song_dir, "sections.json")
+    sections = None
+    sections_gap = None
+    if not os.path.isfile(sections_path):
+        sections_gap = "no sections.json yet"
+    else:
+        try:
+            sections = _rehearsal_sections_ordered(_read_sections_doc(sections_path))
+        except PipelineError as e:
+            sections_gap = str(e)
+    rehearsal_reason = None
+    if sections_gap:
+        rehearsal_reason = sections_gap
+    elif nam_gap:
+        rehearsal_reason = nam_gap
+    elif not rehearsal or not rdeploy:
+        rehearsal_reason = "no Rehearsal Backing deploy recorded"
+    elif rdeploy.get("board") != REHEARSAL_BOARD_TITLE or not rdeploy.get("verification"):
+        rehearsal_reason = "recorded rehearsal deploy is incomplete or on another board"
+    elif rehearsal.get("job_id") != job_id:
+        rehearsal_reason = "recorded rehearsal uses job %r, not %r" % (rehearsal.get("job_id"), job_id)
+    elif rdeploy.get("nam_target") != USER_FILES + "/" + NAM_FOLDER + "/" + os.path.basename(nam_path):
+        rehearsal_reason = "recorded rehearsal uses another NAM capture"
+    else:
+        section_names = [entry["name"] for entry in sections]
+        expected_keys = ["whole"] + ["section:" + name for name in section_names]
+        expected_snapshots = [_rehearsal_snapshot_name(song_title)]
+        for name in section_names:
+            expected_snapshots.append(_rehearsal_snapshot_name(song_title, name))
+        recorded_snapshots = [
+            (sets.get(key) or {}).get("snapshot_name") for key in expected_keys]
+        if sections_changed or rehearsal.get("explicit_sections") != section_names:
+            rehearsal_reason = "sections changed since the last rehearsal deploy"
+        elif set(sets.keys()) != set(expected_keys):
+            rehearsal_reason = "recorded rehearsal sets do not match sections.json"
+        elif recorded_snapshots != expected_snapshots:
+            rehearsal_reason = "recorded rehearsal snapshot names are stale"
+        elif not isinstance(rehearsal.get("song_tag"), int) or not 1 <= rehearsal["song_tag"] <= 127:
+            rehearsal_reason = "recorded rehearsal has no song tag"
+    if rehearsal_reason:
+        gaps["rehearsal"] = rehearsal_reason
+    return gaps
+
+
+def _sync_complete_stages(args, song_title, song_dir, state, songs_dir, dry, sections_changed=False):
+    """Run the Pi-Stomp stages a synced song lacks, in backing, deploy, rehearsal order."""
+    gaps = _sync_song_stage_gaps(song_dir, song_title, state, sections_changed=sections_changed)
+    if "rehearsal" in gaps and not os.path.isfile(os.path.join(song_dir, "sections.json")):
+        gaps.pop("rehearsal")
+        if not dry:
+            print("sync: rehearsal pending for %s: no sections.json yet" % song_title)
+    if not gaps:
+        return "up_to_date"
+    ordered = [stage for stage in ("backing", "deploy", "rehearsal") if stage in gaps]
+    reason = "; ".join("%s: %s" % (stage, gaps[stage]) for stage in ordered)
+    if dry:
+        print("sync: would deploy %s: %s" % (song_title, reason))
+        return "would_deploy"
+    print("sync: deploying %s: %s" % (song_title, reason))
+    common = argparse.Namespace(
+        song=song_title, songs_dir=songs_dir, dry_run=False,
+        pistomp=getattr(args, "pistomp", PISTOMP_URL),
+        backups_dir=getattr(args, "backups_dir", DEFAULT_BACKUPS_DIR),
+        stemdeck=_stemdeck_base(args),
+    )
+    runners = {}
+    backing_args = argparse.Namespace(**vars(common))
+    backing_args.job = None
+    backing_args.omit = []
+    backing_args.format = "flac"
+    runners["backing"] = (cmd_backing, backing_args)
+    deploy_args = argparse.Namespace(**vars(common))
+    deploy_args.nam = None
+    deploy_args.backing = None
+    runners["deploy"] = (cmd_deploy, deploy_args)
+    rehearsal_args = argparse.Namespace(**vars(common))
+    runners["rehearsal"] = (cmd_rehearsal, rehearsal_args)
+    for stage in ordered:
+        print("sync: running %s for %s" % (stage, song_title))
+        runner, stage_args = runners[stage]
+        try:
+            runner(stage_args)
+        except PipelineError as e:
+            raise PipelineError("%s stage failed: %s" % (stage, e))
+    return "deployed"
+
+
 def cmd_sync(args):
     dry = bool(getattr(args, "dry_run", False))
     songs_dir = getattr(args, "songs_dir", None) or DEFAULT_SONGS_DIR
@@ -2188,7 +2326,7 @@ def cmd_sync(args):
     if not cover_rows:
         print("Sheet has no songs in the Cover tab.")
         return
-    imported = updated = skipped = 0
+    imported = updated = skipped = deployed = 0
     failures = []
     for row in cover_rows:
         song_title = row.get("title") or ""
@@ -2253,14 +2391,26 @@ def cmd_sync(args):
                 if os.path.isdir(song_dir):
                     _save_state(song_dir, state)
                 imported += 1
+                if os.path.isdir(song_dir):
+                    outcome = _sync_complete_stages(args, song_title, song_dir, state, songs_dir, dry=False)
+                    if outcome == "deployed":
+                        deployed += 1
                 continue
             if map_error:
                 raise PipelineError(map_error)
             if map_changed or (cover_changed and map_rows is not None):
                 if dry:
                     print("sync: would update sections for %s from map tab %r" % (song_title, tab))
+                    outcome = _sync_complete_stages(
+                        args, song_title, song_dir, state, songs_dir, dry=True,
+                        sections_changed=map_changed)
+                    if outcome == "would_deploy":
+                        deployed += 1
+                    elif outcome == "up_to_date":
+                        skipped += 1
                     continue
                 print("sync: updating sections for %s from map tab %r" % (song_title, tab))
+                sections_before = _sync_sections_signature(song_dir)
                 sec_args = argparse.Namespace(
                     song=song_title, songs_dir=songs_dir, table="sections.txt", job=recorded_job or None,
                     stemdeck=_stemdeck_base(args), dry_run=False, from_sheet=True, from_stemdeck=False,
@@ -2275,14 +2425,28 @@ def cmd_sync(args):
                 }
                 _save_state(song_dir, state)
                 updated += 1
+                sections_changed = _sync_sections_signature(song_dir) != sections_before
             else:
+                outcome = _sync_complete_stages(args, song_title, song_dir, state, songs_dir, dry)
+                if outcome in ("deployed", "would_deploy"):
+                    deployed += 1
+                else:
+                    print("sync: up to date: %s" % song_title)
+                    skipped += 1
+                continue
+            outcome = _sync_complete_stages(
+                args, song_title, song_dir, state, songs_dir, dry,
+                sections_changed=sections_changed)
+            if outcome in ("deployed", "would_deploy"):
+                deployed += 1
+            elif outcome == "up_to_date":
                 print("sync: up to date: %s" % song_title)
                 skipped += 1
         except PipelineError as e:
             failures.append("%s: %s" % (song_title, e))
             print("sync: failed %s: %s" % (song_title, e))
-    print("Sync summary: %d imported, %d sections updated, %d up to date, %d failed" % (
-        imported, updated, skipped, len(failures)))
+    print("Sync summary: %d imported, %d sections updated, %d %s, %d up to date, %d failed" % (
+        imported, updated, deployed, "would deploy" if dry else "deployed", skipped, len(failures)))
     if failures:
         raise PipelineError("sync failed for %d song(s): %s" % (len(failures), "; ".join(failures)))
 
@@ -5586,6 +5750,22 @@ def _read_rehearsal_live(base, settle=0.6):
     return _parse_rehearsal_state(_read_ui_state(base, settle=settle))
 
 
+def _park_cycler_for_snapshot(base, sender, observer, tag=None):
+    """Park the cycler at 000 before configuring a rehearsal snapshot.
+
+    Loading an existing snapshot or running MIDI learn can leave the cycler
+    playing (click Seek CV 0), and a new snapshot has no stored state to reset
+    it. Bouncing Tag parks it so every player's Seek settles at 100 before save.
+    """
+    if tag is None:
+        live = _read_rehearsal_live(base, settle=0.3)
+        tag = ((live.get("cycler") or {}).get("ports") or {}).get("tag")
+    if tag is None:
+        return
+    _reset_cycler_state(sender, observer, float(round(tag)))
+    time.sleep(0.25)
+
+
 def _allocate_cycler_tag(state, exclude):
     rehearsal = state.setdefault("rehearsal", {})
     tags = rehearsal.setdefault("snapshot_tags", {})
@@ -6367,13 +6547,12 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
                     # loading one now toggles stems on the low edge. Bounce Tag
                     # to return the mix to 000 before writing player ports.
                     loaded_tag = _read_rehearsal_live(base, settle=0.3)["cycler"]["ports"].get("tag")
-                    if loaded_tag is not None:
-                        _reset_cycler_state(sender, observer, float(round(loaded_tag)))
-                        time.sleep(0.25)
+                    _park_cycler_for_snapshot(base, sender, observer, tag=loaded_tag)
                 else:
                     # Never use the old empty Default snapshot as a template:
                     # every value below is written explicitly from the set record.
                     snap_id = None
+                    _park_cycler_for_snapshot(base, sender, observer)
                     time.sleep(0.3)
                 _modui_patch_set(sender, observer, NAM_INSTANCE, NAM_MODEL_PARAM, nam_target)
                 _modui_param_set(sender, observer, NAM_INSTANCE + "/input_level", base_levels["input_level"])
@@ -7040,7 +7219,7 @@ def main(argv=None):
     q.add_argument("--poll", type=float, default=2.0)
     q.add_argument("--dry-run", action="store_true")
 
-    q = sub.add_parser("sync", help="Read the Cover tab and import new songs or update changed section maps")
+    q = sub.add_parser("sync", help="Read the Cover tab, import new songs, refresh changed section maps and deploy missing Pi-Stomp stages")
     q.add_argument("--sheet", help="Spreadsheet id or URL (default: from sheet.json)")
     q.add_argument("--sheet-key", help="Service-account key file (default: from sheet.json)")
     q.add_argument("--sheet-config", help="Path to sheet.json")

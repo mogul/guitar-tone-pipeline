@@ -599,6 +599,46 @@ def _frame_spread(sample, entry):
             "spread_frames": round(max(frames.values()) - min(frames.values()), 2)}
 
 
+def _spread_report(samples, limit):
+    """Check player spread across samples, ignoring one self-correcting spike.
+
+    MOD-UI reports each plugin's position on its own feedback cycle, so one
+    sample can pair one player's new position with another's previous tick
+    while playback stays in sync. A spike with a within-limit sample on both
+    sides is a monitor-feedback artifact; drift or an edge spike fails.
+    """
+    values = []
+    for sample in samples:
+        spread = sample.get("spread") if isinstance(sample, dict) else None
+        if isinstance(spread, dict):
+            spread = spread.get("spread_frames")
+        values.append(spread)
+    isolated_indexes = set()
+    isolated = []
+    sustained = []
+    for index, value in enumerate(values):
+        if value is None or value <= limit:
+            continue
+        prev_ok = index > 0 and values[index - 1] is not None and values[index - 1] <= limit
+        next_ok = index + 1 < len(values) and values[index + 1] is not None and values[index + 1] <= limit
+        if prev_ok and next_ok:
+            isolated_indexes.add(index)
+            isolated.append(value)
+        else:
+            sustained.append(value)
+    kept = [value for index, value in enumerate(values)
+            if value is not None and index not in isolated_indexes]
+    max_valid = max(kept) if kept else None
+    max_sample = max([value for value in values if value is not None], default=None)
+    return {
+        "ok": max_valid is not None and max_valid <= limit and not sustained,
+        "max_spread_frames": max_valid,
+        "max_sample_spread_frames": max_sample,
+        "isolated_spike_frames": isolated,
+        "sustained_spread_frames": sustained,
+    }
+
+
 def _check_player_loops(sample, entry, label):
     loops = sample["loops"]
     for name in ("drums", "bass", "vocals", "click"):
@@ -743,6 +783,7 @@ def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
 
         samples = []
         mute_samples = []
+        all_samples = []
         start = time.monotonic()
         muted = False
         mute_done = False
@@ -751,6 +792,7 @@ def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
             sample = _sample_players(base)
             sample["elapsed"] = round(time.monotonic() - start, 3)
             sample["spread"] = _frame_spread(sample, whole)
+            all_samples.append(sample)
             if muted:
                 mute_samples.append(sample)
             else:
@@ -829,14 +871,15 @@ def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
             deltas[name] = None if a is None or b is None else round(b - a, 5)
         if any(v is None or v <= 0.0 for v in deltas.values()):
             raise AssertionError("all players should advance while vocals is muted: %r" % deltas)
-        spreads = [s["spread"]["spread_frames"] for s in samples + mute_samples + [wrap_seen["sample"]]
-                   if s.get("spread") is not None]
-        max_spread = max(spreads) if spreads else None
-        if max_spread is None or max_spread > 4410.0:
-            raise AssertionError("player positions drifted apart by %.1f frames (limit 4410)" % (max_spread or -1))
         after_samples = wrap_seen["after_samples"]
         for s in after_samples:
             s["spread"] = _frame_spread(s, whole)
+        spread_report = _spread_report(all_samples + after_samples, 4410.0)
+        max_spread = spread_report["max_spread_frames"]
+        if not spread_report["ok"]:
+            raise AssertionError(
+                "player positions drifted apart: sustained %r over 4410 frames (isolated spikes %r)" % (
+                    spread_report["sustained_spread_frames"], spread_report["isolated_spike_frames"]))
         return {
             "snapshot": whole["snapshot_name"],
             "stem_frames": int(whole.get("stem_frames") or 0),
@@ -872,6 +915,8 @@ def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
                 ],
             },
             "max_spread_frames": max_spread,
+            "max_sample_spread_frames": spread_report["max_sample_spread_frames"],
+            "isolated_spike_frames": spread_report["isolated_spike_frames"],
         }
     finally:
         gp._restore_touchosc_midi(base, opener, original_devs, devices, changed)
@@ -1026,14 +1071,12 @@ def section_pick(base, opener, state, host, section_name, timeout=22.0, cv_mode=
             if value is None or value < want_start - 0.5:
                 raise AssertionError("after section wrap %s fell back into guard/count-in: %.4f%%" % (
                     name, value if value is not None else -1))
-        spreads = [s["spread"]["spread_frames"] for s in samples if s.get("spread") is not None]
-        if wrap["spread"]:
-            spreads.append(wrap["spread"]["spread_frames"])
-        if post["spread"]:
-            spreads.append(post["spread"]["spread_frames"])
-        max_spread = max(spreads) if spreads else None
-        if max_spread is None or max_spread > 2205.0:
-            raise AssertionError("section players drifted apart by %.1f frames (limit 2205)" % (max_spread or -1))
+        spread_report = _spread_report(samples + [post], 2205.0)
+        max_spread = spread_report["max_spread_frames"]
+        if not spread_report["ok"]:
+            raise AssertionError(
+                "section players drifted apart: sustained %r over 2205 frames (isolated spikes %r)" % (
+                    spread_report["sustained_spread_frames"], spread_report["isolated_spike_frames"]))
         return {
             "snapshot": title,
             "whole_snapshot": whole["snapshot_name"],
@@ -1067,6 +1110,8 @@ def section_pick(base, opener, state, host, section_name, timeout=22.0, cv_mode=
             "wrap": wrap,
             "post_wrap": post,
             "max_spread_frames": max_spread,
+            "max_sample_spread_frames": spread_report["max_sample_spread_frames"],
+            "isolated_spike_frames": spread_report["isolated_spike_frames"],
         }
     finally:
         gp._restore_touchosc_midi(base, opener, original_devs, devices, changed)

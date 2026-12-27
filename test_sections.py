@@ -832,6 +832,11 @@ class SheetWriteTests(unittest.TestCase):
         self.assertEqual(cover[2], "129")
 
 
+LENNY_NAM_FILE = "Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam"
+LENNY_BACKING_FILE = "Lenny Kravitz - Are You Gonna Go My Way - backing (no guitar).flac"
+LENNY_SHEET_ROW = ["Lenny Kravitz", "Are You Gonna Go My Way", "129", "", "", LENNY_SONG, "", ""]
+
+
 class SyncTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="sections-sync-")
@@ -853,6 +858,170 @@ class SyncTests(unittest.TestCase):
         gp.SheetsClient = factory
         self.addCleanup(setattr, gp, "SheetsClient", original)
 
+    def _sync_args(self, dry_run=False):
+        return argparse.Namespace(
+            songs_dir=self.songs_dir, stemdeck=self.stub.base, dry_run=dry_run,
+            sheet=None, sheet_key=None, sheet_config=self.config_file,
+            pistomp="http://127.0.0.1:1", backups_dir=os.path.join(self.tmp.name, "backups"),
+            poll=0.01, timeout=60,
+        )
+
+    def _lenny_map_rows(self):
+        return [list(row) for row in [
+            ("Section", "Bars"), ("Intro", "16"), ("Verse", "16"), ("Chorus", "6"),
+            ("Interlude", "8"), ("Verse 2", "16"), ("Chorus 2", "7"),
+            ("Breakdown", "8"), ("Solo", "17"), ("Interlude 2", "8"), ("Outro-Chorus", "12"),
+        ]]
+
+    def _lenny_sections_doc(self, rows=None):
+        rows = rows or self._lenny_map_rows()
+        parsed = gp._parse_section_rows(rows, require_header=True)
+        grid = gp._bar_grid(LENNY_FIXED_GRID, 215.354)
+        starts = [0.0]
+        cum = 0
+        for _name, count in parsed[:-1]:
+            cum += count
+            starts.append(round(float(grid["beats"][grid["bar_starts"][cum]]), 3))
+        ends = starts[1:] + [round(grid["duration"], 3)]
+        return {"sections": [
+            {"name": name, "start": starts[i], "end": ends[i]}
+            for i, (name, _count) in enumerate(parsed)]}
+
+    def _set_lenny_sheet(self):
+        self.google.tabs["Cover"] = [
+            ["Artist", "Song", "Documented bpm", "Method app link", "Source link",
+             "Song map tab", "StemDeck job", "Notes"],
+            list(LENNY_SHEET_ROW),
+        ]
+        self.google.tabs[LENNY_SONG] = self._lenny_map_rows()
+
+    def _lenny_backing_entry(self, job_id="job-sheet-1"):
+        return {
+            "path": "backing/" + LENNY_BACKING_FILE, "file": LENNY_BACKING_FILE,
+            "format": "flac", "bytes": 13,
+            "sha256": hashlib.sha256(b"FLAC fixture\n").hexdigest(),
+            "stems": ["drums", "bass", "piano", "other", "vocals"],
+            "omitted": ["guitar"], "job_id": job_id,
+        }
+
+    def _lenny_deploy_state(self):
+        return {
+            "board": gp.BOARD_TITLE,
+            "snapshot_name": "AYGGMW",
+            "backing_file": LENNY_BACKING_FILE,
+            "backing_key": "flac|guitar",
+            "nam_file": LENNY_NAM_FILE,
+            "verification": {"snapshot_names": ["AYGGMW"]},
+        }
+
+    def _lenny_rehearsal_state(self, sections_doc, job_id="job-sheet-1"):
+        section_names = [section["name"] for section in sections_doc["sections"]]
+        sets = {"whole": {"snapshot_name": "Whole - Rehearsal - AYGGMW", "song": LENNY_SONG}}
+        for name in section_names:
+            sets["section:" + name] = {
+                "snapshot_name": "%s - Rehearsal - AYGGMW" % name,
+                "song": LENNY_SONG,
+            }
+        return {
+            "song": LENNY_SONG,
+            "job_id": job_id,
+            "explicit_sections": section_names,
+            "sets": sets,
+            "song_tag": 1,
+            "deploy": {
+                "board": gp.REHEARSAL_BOARD_TITLE,
+                "nam_target": gp.USER_FILES + "/" + gp.NAM_FOLDER + "/" + LENNY_NAM_FILE,
+                "verification": {"snapshot_names": [entry["snapshot_name"] for entry in sets.values()]},
+            },
+        }
+
+    def _write_lenny_song(self, *, backing=True, deploy=True, rehearsal=True,
+                          sections=True, sheet_sync=False, job_id="job-sheet-1"):
+        song_dir = os.path.join(self.songs_dir, LENNY_SONG)
+        os.makedirs(os.path.join(song_dir, "tone"), exist_ok=True)
+        os.makedirs(os.path.join(song_dir, "backing"), exist_ok=True)
+        with open(os.path.join(song_dir, "pistomp.txt"), "w", encoding="utf-8") as fh:
+            fh.write("board=Are You Gonna Go My Way\n"
+                     "bundle=/home/pistomp/data/.pedalboards/Are_You_Gonna_Go.pedalboard\n"
+                     "model_a2_after_update=%s\n" % LENNY_NAM_FILE)
+        with open(os.path.join(song_dir, "tone", LENNY_NAM_FILE), "wb") as fh:
+            fh.write(b"NAM fixture\n")
+        sections_doc = self._lenny_sections_doc() if sections else None
+        if sections:
+            with open(os.path.join(song_dir, "sections.json"), "w", encoding="utf-8") as fh:
+                json.dump(sections_doc, fh)
+        state = {"job_id": job_id}
+        if backing:
+            with open(os.path.join(song_dir, "backing", LENNY_BACKING_FILE), "wb") as fh:
+                fh.write(b"FLAC fixture\n")
+            state["backing"] = {"flac|guitar": self._lenny_backing_entry(job_id)}
+            state["backing_last"] = {
+                "key": "flac|guitar", "path": "backing/" + LENNY_BACKING_FILE,
+                "format": "flac", "omit": ["guitar"],
+            }
+        if deploy:
+            state["deploy"] = self._lenny_deploy_state()
+        if rehearsal:
+            state["rehearsal"] = self._lenny_rehearsal_state(
+                sections_doc or self._lenny_sections_doc(), job_id)
+        if sheet_sync:
+            cover_row = {
+                "artist": "Lenny Kravitz", "song": "Are You Gonna Go My Way",
+                "documented_bpm": "129", "method_app_link": "", "source_link": "",
+                "song_map_tab": LENNY_SONG, "stemdeck_job": "", "notes": "",
+            }
+            state["sheet_sync"] = {
+                "cover_sha256": gp._cover_sha256(cover_row),
+                "map_sha256": gp._section_rows_sha256(
+                    gp._parse_section_rows(self._lenny_map_rows(), require_header=True)),
+                "sheet_tab": LENNY_SONG,
+                "updated_utc": "2026-12-25T22:56:07Z",
+            }
+        with open(os.path.join(song_dir, "practice.json"), "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+        return song_dir, state
+
+    def _record_lenny_stage(self, song_title, stage):
+        song_dir = os.path.join(self.songs_dir, song_title)
+        state_path = os.path.join(song_dir, "practice.json")
+        with open(state_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        job_id = state.get("job_id") or "job-sheet-1"
+        if stage == "backing":
+            os.makedirs(os.path.join(song_dir, "backing"), exist_ok=True)
+            with open(os.path.join(song_dir, "backing", LENNY_BACKING_FILE), "wb") as fh:
+                fh.write(b"FLAC fixture\n")
+            state["backing"] = {"flac|guitar": self._lenny_backing_entry(job_id)}
+            state["backing_last"] = {
+                "key": "flac|guitar", "path": "backing/" + LENNY_BACKING_FILE,
+                "format": "flac", "omit": ["guitar"],
+            }
+        elif stage == "deploy":
+            state["deploy"] = self._lenny_deploy_state()
+        elif stage == "rehearsal":
+            with open(os.path.join(song_dir, "sections.json"), encoding="utf-8") as fh:
+                sections_doc = json.load(fh)
+            state["rehearsal"] = self._lenny_rehearsal_state(sections_doc, job_id)
+        with open(state_path, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+
+    def _stub_stage_runners(self, calls, record=True):
+        originals = {name: getattr(gp, name)
+                     for name in ("cmd_backing", "cmd_deploy", "cmd_rehearsal")}
+
+        def make(stage):
+            def runner(args):
+                calls.append((stage, args))
+                if record:
+                    self._record_lenny_stage(args.song, stage)
+            return runner
+
+        for name, stage in (("cmd_backing", "backing"), ("cmd_deploy", "deploy"),
+                            ("cmd_rehearsal", "rehearsal")):
+            setattr(gp, name, make(stage))
+        for name, original in originals.items():
+            self.addCleanup(setattr, gp, name, original)
+
     def test_no_argument_sync_imports_new_song_then_skips_it(self):
         self.google.tabs["Cover"] = [
             ["Artist", "Song", "Documented bpm", "Method app link", "Source link",
@@ -866,18 +1035,43 @@ class SyncTests(unittest.TestCase):
         def fake_youtube(args):
             calls.append(args)
             song_dir = os.path.join(self.songs_dir, "New Artist - New Song")
-            os.makedirs(song_dir, exist_ok=True)
+            os.makedirs(os.path.join(song_dir, "tone"), exist_ok=True)
+            os.makedirs(os.path.join(song_dir, "backing"), exist_ok=True)
+            with open(os.path.join(song_dir, "pistomp.txt"), "w", encoding="utf-8") as fh:
+                fh.write("board=New Song\n"
+                         "bundle=/home/pistomp/data/.pedalboards/New_Song.pedalboard\n"
+                         "model_a2_after_update=New Artist - New Song.nam\n")
+            with open(os.path.join(song_dir, "tone", "New Artist - New Song.nam"), "wb") as fh:
+                fh.write(b"NAM fixture\n")
+            backing_file = "New Artist - New Song - backing (no guitar).flac"
+            with open(os.path.join(song_dir, "backing", backing_file), "wb") as fh:
+                fh.write(b"FLAC fixture\n")
+            state = {
+                "job_id": "job-new-1",
+                "backing": {"flac|guitar": {
+                    "path": "backing/" + backing_file, "file": backing_file,
+                    "format": "flac", "bytes": 13,
+                    "sha256": hashlib.sha256(b"FLAC fixture\n").hexdigest(),
+                    "stems": ["drums", "bass", "piano", "other", "vocals"],
+                    "omitted": ["guitar"], "job_id": "job-new-1",
+                }},
+                "backing_last": {
+                    "key": "flac|guitar", "path": "backing/" + backing_file,
+                    "format": "flac", "omit": ["guitar"],
+                },
+                "deploy": {
+                    "board": gp.BOARD_TITLE, "snapshot_name": "NS",
+                    "backing_file": backing_file, "backing_key": "flac|guitar",
+                    "nam_file": "New Artist - New Song.nam",
+                    "verification": {"snapshot_names": ["NS"]},
+                },
+            }
             with open(os.path.join(song_dir, "practice.json"), "w", encoding="utf-8") as fh:
-                json.dump({"job_id": "job-new-1"}, fh)
+                json.dump(state, fh)
 
         gp.cmd_youtube = fake_youtube
         self.addCleanup(setattr, gp, "cmd_youtube", original_youtube)
-        args = argparse.Namespace(
-            songs_dir=self.songs_dir, stemdeck=self.stub.base, dry_run=False,
-            sheet=None, sheet_key=None, sheet_config=self.config_file,
-            pistomp="http://127.0.0.1:1", backups_dir=os.path.join(self.tmp.name, "backups"),
-            poll=0.01, timeout=60,
-        )
+        args = self._sync_args()
         with contextlib.redirect_stdout(io.StringIO()):
             gp.cmd_sync(args)
         self.assertEqual(len(calls), 1)
@@ -889,38 +1083,128 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_no_argument_sync_rereads_changed_map_and_skips_unchanged(self):
-        song_dir = os.path.join(self.songs_dir, LENNY_SONG)
-        os.makedirs(song_dir)
-        with open(os.path.join(song_dir, "practice.json"), "w", encoding="utf-8") as fh:
-            json.dump({"job_id": "job-sheet-1"}, fh)
-        self.google.tabs["Cover"] = [
-            ["Artist", "Song", "Documented bpm", "Method app link", "Source link",
-             "Song map tab", "StemDeck job", "Notes"],
-            ["Lenny Kravitz", "Are You Gonna Go My Way", "129", "", "", LENNY_SONG, "", ""],
-        ]
-        self.google.tabs[LENNY_SONG] = [list(row) for row in [
-            ("Section", "Bars"), ("Intro", "16"), ("Verse", "16"), ("Chorus", "6"),
-            ("Interlude", "8"), ("Verse 2", "16"), ("Chorus 2", "7"),
-            ("Breakdown", "8"), ("Solo", "17"), ("Interlude 2", "8"), ("Outro-Chorus", "12"),
-        ]]
-        args = argparse.Namespace(
-            songs_dir=self.songs_dir, stemdeck=self.stub.base, dry_run=False,
-            sheet=None, sheet_key=None, sheet_config=self.config_file,
-            pistomp="http://127.0.0.1:1", backups_dir=os.path.join(self.tmp.name, "backups"),
-            poll=0.01, timeout=60,
-        )
+        self._set_lenny_sheet()
+        self._write_lenny_song(sheet_sync=False)
+        originals = {name: getattr(gp, name) for name in ("cmd_backing", "cmd_deploy", "cmd_rehearsal")}
+        forbidden = []
+        rehearsal_calls = []
+
+        def reject(stage):
+            def runner(args):
+                forbidden.append((stage, args))
+                raise AssertionError("%s should not run for an unchanged deployment" % stage)
+            return runner
+
+        gp.cmd_backing = reject("backing")
+        gp.cmd_deploy = reject("deploy")
+        gp.cmd_rehearsal = lambda args: rehearsal_calls.append(args)
+        for name, original in originals.items():
+            self.addCleanup(setattr, gp, name, original)
+        args = self._sync_args()
         with contextlib.redirect_stdout(io.StringIO()):
             gp.cmd_sync(args)
         self.assertEqual(len(self.stub.patches), 1)
+        self.assertEqual(forbidden, [])
+        self.assertEqual(rehearsal_calls, [])
         with contextlib.redirect_stdout(io.StringIO()):
             gp.cmd_sync(args)
         self.assertEqual(len(self.stub.patches), 1)
-        # Rename the last section in the Sheet; the map hash changes and sync re-runs.
+        self.assertEqual(rehearsal_calls, [])
+        # Rename the last section in the Sheet; the map hash changes and only
+        # the rehearsal sets, which depend on section names, are redeployed.
         self.google.tabs[LENNY_SONG][-1][0] = "Outro"
         with contextlib.redirect_stdout(io.StringIO()):
             gp.cmd_sync(args)
         self.assertEqual(len(self.stub.patches), 2)
         self.assertEqual(self.stub.patches[-1]["sections"][-1]["name"], "Outro")
+        self.assertEqual(len(rehearsal_calls), 1)
+        self.assertEqual(rehearsal_calls[0].song, LENNY_SONG)
+        self.assertEqual(forbidden, [])
+        # Shift the Intro/Verse boundary without renaming sections; the
+        # rehearsal stem loop points change and need a redeploy too.
+        self.google.tabs[LENNY_SONG][1][1] = "14"
+        self.google.tabs[LENNY_SONG][2][1] = "18"
+        with contextlib.redirect_stdout(io.StringIO()):
+            gp.cmd_sync(args)
+        self.assertEqual(len(self.stub.patches), 3)
+        self.assertEqual(len(rehearsal_calls), 2)
+        self.assertEqual(forbidden, [])
+
+    def test_sync_runs_missing_stages_for_sheet_synced_song_and_then_skips(self):
+        self._set_lenny_sheet()
+        song_dir, _state = self._write_lenny_song(
+            backing=False, deploy=False, rehearsal=False, sheet_sync=True)
+        calls = []
+        self._stub_stage_runners(calls)
+        args = self._sync_args()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gp.cmd_sync(args)
+        self.assertEqual([stage for stage, _args in calls], ["backing", "deploy", "rehearsal"])
+        for _stage, stage_args in calls:
+            self.assertEqual(stage_args.song, LENNY_SONG)
+            self.assertEqual(stage_args.songs_dir, self.songs_dir)
+            self.assertEqual(stage_args.stemdeck, self.stub.base)
+            self.assertEqual(stage_args.pistomp, "http://127.0.0.1:1")
+            self.assertEqual(stage_args.backups_dir, os.path.join(self.tmp.name, "backups"))
+            self.assertFalse(stage_args.dry_run)
+        text = out.getvalue()
+        self.assertIn("sync: deploying %s" % LENNY_SONG, text)
+        self.assertIn("sync: running backing for %s" % LENNY_SONG, text)
+        self.assertIn("sync: running deploy for %s" % LENNY_SONG, text)
+        self.assertIn("sync: running rehearsal for %s" % LENNY_SONG, text)
+        self.assertIn(
+            "Sync summary: 0 imported, 0 sections updated, 1 deployed, 0 up to date, 0 failed",
+            text)
+        with open(os.path.join(song_dir, "practice.json"), encoding="utf-8") as fh:
+            state = json.load(fh)
+        self.assertEqual(gp._sync_song_stage_gaps(song_dir, LENNY_SONG, state), {})
+        out2 = io.StringIO()
+        with contextlib.redirect_stdout(out2):
+            gp.cmd_sync(args)
+        self.assertEqual(len(calls), 3)
+        self.assertIn("sync: up to date: %s" % LENNY_SONG, out2.getvalue())
+        self.assertIn("0 deployed, 1 up to date", out2.getvalue())
+
+    def test_sync_dry_run_reports_missing_deploy_without_running_stages(self):
+        self._set_lenny_sheet()
+        song_dir, _state = self._write_lenny_song(
+            backing=False, deploy=False, rehearsal=False, sheet_sync=True)
+        state_path = os.path.join(song_dir, "practice.json")
+        with open(state_path, "rb") as fh:
+            before = fh.read()
+        calls = []
+        self._stub_stage_runners(calls)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            gp.cmd_sync(self._sync_args(dry_run=True))
+        self.assertEqual(calls, [])
+        with open(state_path, "rb") as fh:
+            self.assertEqual(fh.read(), before)
+        text = out.getvalue()
+        self.assertIn("sync: would deploy %s: backing:" % LENNY_SONG, text)
+        self.assertIn("deploy:", text)
+        self.assertIn("rehearsal:", text)
+        self.assertIn("1 would deploy, 0 up to date, 0 failed", text)
+
+    def test_stage_gap_detection_rejects_old_snapshot_names_and_changed_sections(self):
+        self._set_lenny_sheet()
+        song_dir, state = self._write_lenny_song(sheet_sync=True)
+        self.assertEqual(gp._sync_song_stage_gaps(song_dir, LENNY_SONG, state), {})
+        stale_deploy = json.loads(json.dumps(state))
+        stale_deploy["deploy"]["snapshot_name"] = LENNY_SONG
+        self.assertEqual(list(gp._sync_song_stage_gaps(song_dir, LENNY_SONG, stale_deploy)), ["deploy"])
+        stale_rehearsal = json.loads(json.dumps(state))
+        for entry in stale_rehearsal["rehearsal"]["sets"].values():
+            entry["snapshot_name"] = entry["snapshot_name"].replace("AYGGMW", LENNY_SONG)
+        self.assertEqual(list(gp._sync_song_stage_gaps(song_dir, LENNY_SONG, stale_rehearsal)), ["rehearsal"])
+        sections_path = os.path.join(song_dir, "sections.json")
+        with open(sections_path, encoding="utf-8") as fh:
+            sections_doc = json.load(fh)
+        sections_doc["sections"][-1]["name"] = "Outro"
+        with open(sections_path, "w", encoding="utf-8") as fh:
+            json.dump(sections_doc, fh)
+        self.assertEqual(list(gp._sync_song_stage_gaps(song_dir, LENNY_SONG, state)), ["rehearsal"])
 
 
 if __name__ == "__main__":
