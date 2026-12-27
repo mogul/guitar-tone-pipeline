@@ -10,7 +10,7 @@
 	a lv2:Plugin, mod:ControlVoltagePlugin ;
 	doap:name "Stem Cycler" ;
 	lv2:minorVersion 1 ;
-	lv2:microVersion 2 ;
+	lv2:microVersion 4 ;
 
 	rdfs:comment """
 Cycle the four backing players through the eight stem mix states. One
@@ -24,11 +24,23 @@ value rose or fell, and 0.5 itself never toggles. A host that resets trigger
 ports to their default after each block thus toggles on an On pulse and on an
 Off pulse alike; all eight states are valid mixes. State reports the current
 state index 0 to 7. A change of Tag resets the state to 000 and ignores Next
-or Flip edges in the same process block. Run, Seek and the stem gates are
-control voltage outputs: state 000 parks the players with Run 0 V, Seek 10 V
-and all gates 10 V; playing states hold Run 10 V and Seek 0 V and set each
-gate to 10 V when its stem is on and 0 V when off, ramping gate changes over
-about 15 ms.
+or Flip edges in the same process block. Pre-roll is the lead-in in seconds
+stored per snapshot: when the state leaves 000, Run 10 V and Seek 0 V start
+the click player at once while Stem Run stays 0 V and Stem Seek stays 0 V for
+Pre-roll seconds; then Stem Run rises to 10 V and Stem Seek rises to 10 V in
+the same sample so the full stems start together at their loop point. Changes
+among the playing mixes keep the current lead-in and release state. Snapshot
+is an identifier stored per snapshot: changing it while a mix is playing keeps
+that mix, holds all players off for a short 0.5 s settle window, then restarts
+the click at 0 V and runs the new snapshot's pre-roll before releasing the
+stems; changing it while parked stays parked. State 000 parks the players with
+Run 0 V, Seek 10 V, Stem Run 0 V, Stem Seek 10 V and all gates 10 V; playing
+states set each gate to 10 V when its stem is on and 0 V when off, ramping
+gate changes over about 15 ms. Click Loop is the click player's loop start
+percent for the loaded snapshot, and Click Loop CV outputs it continuously as
+0 to 10 V (percent times 0.1) so the click loop point stays at the snapshot's
+value when Audio File Plus resets its loop point while loading a new click
+file.
 """ ;
 
 	lv2:port
@@ -140,6 +152,64 @@ about 15 ms.
 		lv2:minimum 0 ;
 		lv2:maximum 7 ;
 		lv2:portProperty lv2:integer ;
+	],
+	[
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 11 ;
+		lv2:symbol "pre_roll" ;
+		lv2:name "Pre-roll" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 10.0 ;
+	],
+	[
+		a lv2:OutputPort, lv2:CVPort, mod:CVPort ;
+		lv2:index 12 ;
+		lv2:symbol "stem_run" ;
+		lv2:name "Stem Run" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 10.0 ;
+		units:unit mod:volts ;
+	],
+	[
+		a lv2:OutputPort, lv2:CVPort, mod:CVPort ;
+		lv2:index 13 ;
+		lv2:symbol "stem_seek" ;
+		lv2:name "Stem Seek" ;
+		lv2:default 10.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 10.0 ;
+		units:unit mod:volts ;
+	],
+	[
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 14 ;
+		lv2:symbol "snapshot" ;
+		lv2:name "Snapshot" ;
+		lv2:default 0 ;
+		lv2:minimum 0 ;
+		lv2:maximum 127 ;
+		lv2:portProperty lv2:integer ;
+	],
+	[
+		a lv2:InputPort, lv2:ControlPort ;
+		lv2:index 15 ;
+		lv2:symbol "click_loop" ;
+		lv2:name "Click Loop" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 100.0 ;
+	],
+	[
+		a lv2:OutputPort, lv2:CVPort, mod:CVPort ;
+		lv2:index 16 ;
+		lv2:symbol "click_loop_cv" ;
+		lv2:name "Click Loop" ;
+		lv2:default 0.0 ;
+		lv2:minimum 0.0 ;
+		lv2:maximum 10.0 ;
+		units:unit mod:volts ;
 	] ;
 
 	modgui:gui [

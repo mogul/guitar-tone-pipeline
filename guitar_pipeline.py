@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Look up a song's rig on ToneAdapt, search Tone3000 captures, add a song folder,
-and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.30.0.
+and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.31.0.
 
 Stdlib only so it runs with the Python already on the Windows PC. No account is
 used: ToneAdapt community pages and Tone3000's public capture endpoints answer
@@ -413,18 +413,19 @@ REHEARSAL_PLAYERS = (
     ("click", "/graph/click"),
 )
 REHEARSAL_CV_MAPS = (
-    ("run", "Run", "/graph/drums", "enabled", 0.0, 1.0, 0.0),
-    ("run", "Run", "/graph/bass", "enabled", 0.0, 1.0, 0.0),
-    ("run", "Run", "/graph/vocals", "enabled", 0.0, 1.0, 0.0),
     ("run", "Run", "/graph/click", "enabled", 0.0, 1.0, 0.0),
-    ("seek", "Seek", "/graph/drums", "seek", 0.0, 100.0, 100.0),
-    ("seek", "Seek", "/graph/bass", "seek", 0.0, 100.0, 100.0),
-    ("seek", "Seek", "/graph/vocals", "seek", 0.0, 100.0, 100.0),
+    ("run", "Run", ANNOUNCER_INSTANCE, "run", 0.0, 1.0, 0.0),
+    ("stem_run", "Stem Run", "/graph/drums", "enabled", 0.0, 1.0, 0.0),
+    ("stem_run", "Stem Run", "/graph/bass", "enabled", 0.0, 1.0, 0.0),
+    ("stem_run", "Stem Run", "/graph/vocals", "enabled", 0.0, 1.0, 0.0),
     ("seek", "Seek", "/graph/click", "seek", 0.0, 100.0, 100.0),
+    ("click_loop", "Click Loop", "/graph/click", "loop_start", 0.0, 100.0, 0.0),
+    ("stem_seek", "Stem Seek", "/graph/drums", "seek", 0.0, 100.0, 100.0),
+    ("stem_seek", "Stem Seek", "/graph/bass", "seek", 0.0, 100.0, 100.0),
+    ("stem_seek", "Stem Seek", "/graph/vocals", "seek", 0.0, 100.0, 100.0),
     ("gate_bass", "Gate Bass", "/graph/bass", "volume", 0.0, 100.0, 100.0),
     ("gate_drums", "Gate Drums", "/graph/drums", "volume", 0.0, 100.0, 100.0),
     ("gate_vocals", "Gate Vocals", "/graph/vocals", "volume", 0.0, 100.0, 100.0),
-    ("run", "Run", ANNOUNCER_INSTANCE, "run", 0.0, 1.0, 0.0),
     ("gate_bass", "Gate Bass", ANNOUNCER_INSTANCE, "gate_bass", 0.0, 1.0, 0.0),
     ("gate_drums", "Gate Drums", ANNOUNCER_INSTANCE, "gate_drums", 0.0, 1.0, 0.0),
     ("gate_vocals", "Gate Vocals", ANNOUNCER_INSTANCE, "gate_vocals", 0.0, 1.0, 0.0),
@@ -2593,8 +2594,11 @@ def _reset_cycler_state(sender, observer, tag):
     if tag is None:
         return
     tag_value = float(tag)
-    other = 0.0 if tag_value != 0.0 else 1.0
-    _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/tag", other)
+    base = int(round(tag_value))
+    other = (base % 127) + 1
+    if other == base:
+        other = (other % 127) + 1
+    _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/tag", float(other))
     time.sleep(0.15)
     _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/tag", tag_value)
 
@@ -2762,14 +2766,18 @@ def _file_manager_head(file_base, folder, filename, opener):
     return status, size, url
 
 
-def _upload_user_file(file_base, folder, local_path, opener):
-    filename = os.path.basename(local_path)
+def _upload_user_file(file_base, folder, local_path, opener, target_name=None):
+    filename = target_name or os.path.basename(local_path)
     local_size = os.path.getsize(local_path)
     status, remote_size, url = _file_manager_head(file_base, folder, filename, opener)
     if status == 200 and remote_size == local_size:
         return "skipped", url
     if status not in (200, 404):
         raise PipelineError("cannot check %s/%s: HTTP %s" % (folder, filename, status))
+    if status == 200:
+        # MOD File Manager renames an upload that collides with a different
+        # existing file; remove the old target first so the path stays exact.
+        _delete_user_file(file_base, folder, filename, opener)
     boundary = "----GuitarPipeline" + uuid.uuid4().hex
     with open(local_path, "rb") as fh:
         content = fh.read()
@@ -2794,6 +2802,33 @@ def _upload_user_file(file_base, folder, local_path, opener):
         raise PipelineError("uploaded %s to %s but remote size is %s (expected %d)" % (
             filename, folder, remote_size, local_size))
     return "uploaded", url
+
+
+def _delete_user_file(file_base, folder, filename, opener):
+    # MOD File Manager answers GET /remove/... with a confirmation page and
+    # deletes only when the same URL is posted.
+    url = "%s/remove/%s/%s" % (
+        file_base, urllib.parse.quote(folder, safe=""), urllib.parse.quote(filename, safe=""))
+    status, _, body = _request(opener, "POST", url, data=b"", timeout=30)
+    if status != 200:
+        raise PipelineError("could not delete %s/%s: HTTP %s %s" % (folder, filename, status, body[:200]))
+    status, _, _ = _file_manager_head(file_base, folder, filename, opener)
+    if status == 200:
+        raise PipelineError("delete %s/%s still exists after remove" % (folder, filename))
+    return True
+
+
+def _list_user_files(file_base, folder, opener):
+    url = "%s/browse/%s" % (file_base, urllib.parse.quote(folder, safe=""))
+    status, _, body = _request(opener, "GET", url, timeout=30)
+    if status != 200:
+        raise PipelineError("could not list %s: HTTP %s %s" % (folder, status, body[:200]))
+    prefix = "/download/file/" + urllib.parse.quote(folder, safe="") + "/"
+    names = []
+    for href, label in re.findall(r'href="([^"]+)"[^>]*>([^<]+)</a>', body.decode("utf-8", "replace")):
+        if href.startswith(prefix):
+            names.append(html.unescape(label))
+    return names
 
 
 def _resolve_local(song_dir, value):
@@ -4824,25 +4859,78 @@ def _plan_rehearsal_set(song_title, grid, sample_rate, channels, stem_frames, se
     for offset in bar["click_offsets_seconds"]:
         frame = int(round(offset * sample_rate))
         click_offsets.append(max(0, min(leadin_frames - 1, frame)))
-    total_frames = guard_frames + leadin_frames + music_frames
-    loop_start = round(100.0 * (guard_frames + leadin_frames) / float(total_frames), 9)
+    pre_roll_frames = guard_frames + leadin_frames
+    click_frames = pre_roll_frames + music_frames
+    click_loop_start = round(100.0 * pre_roll_frames / float(click_frames), 9)
+    stem_loop_start = round(100.0 * music_start_frame / float(stem_frames), 9)
+    stem_loop_end = round(100.0 * music_end_frame / float(stem_frames), 9)
     return {
         "song": song_title,
         "section": ({"name": section["name"], "start": start_s, "end": end_s} if section else None),
         "bar": bar,
         "guard_frames": guard_frames,
         "leadin_frames": leadin_frames,
+        "pre_roll_frames": pre_roll_frames,
+        "pre_roll_seconds": round(pre_roll_frames / float(sample_rate), 9),
         "music_start_frame": music_start_frame,
         "music_end_frame": music_end_frame,
         "music_frames": music_frames,
-        "total_frames": total_frames,
+        "stem_frames": int(stem_frames),
+        "click_frames": click_frames,
+        "click_loop_start_percent": click_loop_start,
+        "click_loop_end_percent": 100.0,
+        "stem_loop_start_percent": stem_loop_start,
+        "stem_loop_end_percent": stem_loop_end,
         "click_offsets_frames": click_offsets,
-        "loop_start_percent": loop_start,
-        "loop_end_percent": 100.0,
         "sample_rate": sample_rate,
         "channels": channels,
     }
 
+
+def _rehearsal_role_loop(entry, role):
+    # Entries from the full-stem design carry separate click and stem loop
+    # points; older saved entries keep one shared range for every player.
+    loops = entry.get("loops")
+    if isinstance(loops, dict) and loops.get(role) is not None:
+        pair = loops[role]
+        return float(pair[0]), float(pair[1])
+    if role == "click" and entry.get("click_loop_start_percent") is not None:
+        return (float(entry["click_loop_start_percent"]),
+                float(entry.get("click_loop_end_percent", 100.0)))
+    if role != "click" and entry.get("stem_loop_start_percent") is not None:
+        return (float(entry["stem_loop_start_percent"]),
+                float(entry.get("stem_loop_end_percent", 100.0)))
+    return float(entry["loop_start_percent"]), float(entry.get("loop_end_percent", 100.0))
+
+
+def _rehearsal_role_frames(entry, role):
+    frames = entry.get("frames")
+    if isinstance(frames, dict) and role in frames and frames.get(role):
+        return int(frames[role])
+    if role == "click" and entry.get("click_frames"):
+        return int(entry["click_frames"])
+    if role != "click" and entry.get("stem_frames"):
+        return int(entry["stem_frames"])
+    return int(entry.get("total_frames") or 0)
+
+
+def _rehearsal_role_seconds(entry, role):
+    frames = _rehearsal_role_frames(entry, role)
+    rate = float(entry.get("sample_rate") or 44100.0)
+    return frames / rate if frames and rate else 0.0
+
+
+def _rehearsal_entry_pre_roll(entry):
+    if entry.get("pre_roll_seconds") is not None:
+        return float(entry["pre_roll_seconds"])
+    guard = int(entry.get("guard_frames") or 0)
+    leadin = int(entry.get("leadin_frames") or 0)
+    rate = float(entry.get("sample_rate") or 44100.0)
+    return (guard + leadin) / rate if rate else 0.0
+
+
+def _rehearsal_shared_stem_file(song_title, role):
+    return "%s - rehearsal - %s.flac" % (clean_name(song_title), role)
 
 def _rehearsal_set_key(section):
     return "whole" if not section else "section:%s" % section["name"]
@@ -4987,11 +5075,18 @@ def _assemble_rehearsal_set(song_dir, song_title, state, job_id, stem_info, plan
     set_dir = os.path.join(song_dir, set_dir_rel)
     source_hashes = {stem: stem_info["probes"][stem]["sha256"] for stem in REHEARSAL_STEMS}
     config = {
+        "design": "full-stems-v1",
         "job_id": job_id,
         "source_hashes": source_hashes,
         "sample_rate": plan["sample_rate"],
         "channels": plan["channels"],
-        "stem_frames": stem_info["frames"],
+        "stem_frames": plan["stem_frames"],
+        "click_frames": plan["click_frames"],
+        "pre_roll_frames": plan["pre_roll_frames"],
+        "click_loop_start_percent": plan["click_loop_start_percent"],
+        "click_loop_end_percent": plan["click_loop_end_percent"],
+        "stem_loop_start_percent": plan["stem_loop_start_percent"],
+        "stem_loop_end_percent": plan["stem_loop_end_percent"],
         "countin": dict(REHEARSAL_COUNTIN),
         "section": plan["section"],
         "bar": plan["bar"],
@@ -5013,65 +5108,70 @@ def _assemble_rehearsal_set(song_dir, song_title, state, job_id, stem_info, plan
             existing["snapshot_name"] = _rehearsal_snapshot_name(song_title, section_name)
             existing["original_section_name"] = (
                 section.get("original_name", section_name) if section else None)
-            print("Reusing rehearsal set %s (%d files, %d frames each)" % (
-                key, len(files), existing.get("total_frames", 0)))
+            print("Reusing rehearsal set %s (%d files, %d click frames / %d full stem frames)" % (
+                key, len(files), existing.get("click_frames", 0), existing.get("stem_frames", 0)))
             return existing
     os.makedirs(set_dir, exist_ok=True)
     files = {}
     for role in list(REHEARSAL_STEMS) + ["click"]:
-        filename = "%s - %s.flac" % (file_base, role)
-        out_path = os.path.join(set_dir, filename)
-        tmp_path = out_path + ".part.flac"
-        rel = set_dir_rel + "/" + filename
-        try:
-            if role == "click":
+        if role == "click":
+            filename = "%s - click.flac" % file_base
+            out_path = os.path.join(set_dir, filename)
+            tmp_path = out_path + ".part.flac"
+            rel = set_dir_rel + "/" + filename
+            try:
                 def writer(stdin, _sr=plan["sample_rate"], _ch=plan["channels"], _lead=plan["leadin_frames"],
-                           _total=plan["total_frames"], _guard=plan["guard_frames"],
+                           _total=plan["click_frames"], _guard=plan["guard_frames"],
                            _music=plan["music_frames"], _offsets=plan["click_offsets_frames"]):
                     _write_zeros(stdin, _guard * _ch * 2)
                     stdin.write(_click_leadin_pcm(_sr, _ch, _lead, _offsets))
                     _write_zeros(stdin, _music * _ch * 2)
                 _encode_flac(tmp_path, plan["sample_rate"], plan["channels"], "s16le", writer, ffmpeg=ffmpeg)
-            else:
-                source = stem_info["probes"][role]["path"]
-                ch = plan["channels"]
-                total_frames = plan["total_frames"]
-                guard = plan["guard_frames"]
-                lead = plan["leadin_frames"]
-                def writer(stdin, _source=source, _sr=plan["sample_rate"], _ch=ch, _guard=guard, _lead=lead,
-                           _start=plan["music_start_frame"], _music=plan["music_frames"], _total=total_frames):
-                    _write_zeros(stdin, (_guard + _lead) * _ch * 4)
-                    _copy_decoded_stem(_source, stdin, _sr, _ch, _start, _music, ffmpeg=ffmpeg)
-                _encode_flac(tmp_path, plan["sample_rate"], plan["channels"], "s32le", writer, ffmpeg=ffmpeg)
-            info = _probe_flac(tmp_path, ffprobe, label="assembled %s %s" % (key, role))
-            if info["frames"] != plan["total_frames"]:
-                raise PipelineError("assembled %s %s has %d frames, expected %d" % (
-                    key, role, info["frames"], plan["total_frames"]))
-            if info["sample_rate"] != plan["sample_rate"] or info["channels"] != plan["channels"]:
-                raise PipelineError("assembled %s %s has %d Hz/%d channels, expected %d Hz/%d" % (
-                    key, role, info["sample_rate"], info["channels"], plan["sample_rate"], plan["channels"]))
-            os.replace(tmp_path, out_path)
-        finally:
-            if os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-        files[role] = {
-            "path": rel,
-            "file": filename,
-            "bytes": os.path.getsize(out_path),
-            "sha256": _sha256_file(out_path),
-            "frames": info["frames"],
-            "sample_rate": info["sample_rate"],
-            "channels": info["channels"],
-            "bits": info["bits"],
-            "codec": info["codec"],
-        }
-    frames_seen = sorted({entry["frames"] for entry in files.values()})
-    if frames_seen != [plan["total_frames"]]:
-        raise PipelineError("assembled files do not share the expected frame count: %r vs %d" % (
-            frames_seen, plan["total_frames"]))
+                info = _probe_flac(tmp_path, ffprobe, label="assembled %s click" % key)
+                if info["frames"] != plan["click_frames"]:
+                    raise PipelineError("assembled %s click has %d frames, expected %d" % (
+                        key, info["frames"], plan["click_frames"]))
+                if info["sample_rate"] != plan["sample_rate"] or info["channels"] != plan["channels"]:
+                    raise PipelineError("assembled %s click has %d Hz/%d channels, expected %d Hz/%d" % (
+                        key, info["sample_rate"], info["channels"], plan["sample_rate"], plan["channels"]))
+                os.replace(tmp_path, out_path)
+            finally:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+            files[role] = {
+                "path": rel,
+                "file": filename,
+                "bytes": os.path.getsize(out_path),
+                "sha256": _sha256_file(out_path),
+                "frames": info["frames"],
+                "sample_rate": info["sample_rate"],
+                "channels": info["channels"],
+                "bits": info["bits"],
+                "codec": info["codec"],
+            }
+        else:
+            # The three stems share the exported full-length FLAC files; no
+            # per-section copy is written or uploaded.
+            probe = stem_info["probes"][role]
+            source_path = probe["path"]
+            if probe["frames"] != plan["stem_frames"]:
+                raise PipelineError("full stem %s has %d frames, expected %d" % (
+                    role, probe["frames"], plan["stem_frames"]))
+            rel = os.path.relpath(source_path, song_dir).replace(os.sep, "/")
+            files[role] = {
+                "path": rel,
+                "file": _rehearsal_shared_stem_file(song_title, role),
+                "bytes": probe.get("bytes") or os.path.getsize(source_path),
+                "sha256": probe["sha256"],
+                "frames": probe["frames"],
+                "sample_rate": probe["sample_rate"],
+                "channels": probe["channels"],
+                "bits": probe.get("bits"),
+                "codec": probe.get("codec"),
+            }
     snapshot_name = _rehearsal_snapshot_name(song_title, section_name)
     entry = {
         "key": key,
@@ -5085,41 +5185,53 @@ def _assemble_rehearsal_set(song_dir, song_title, state, job_id, stem_info, plan
         "bar": plan["bar"],
         "guard_frames": plan["guard_frames"],
         "leadin_frames": plan["leadin_frames"],
+        "pre_roll_frames": plan["pre_roll_frames"],
+        "pre_roll_seconds": plan["pre_roll_seconds"],
         "click_offsets_frames": plan["click_offsets_frames"],
         "music_start_frame": plan["music_start_frame"],
         "music_end_frame": plan["music_end_frame"],
         "music_frames": plan["music_frames"],
-        "total_frames": plan["total_frames"],
+        "stem_frames": plan["stem_frames"],
+        "click_frames": plan["click_frames"],
+        "click_loop_start_percent": plan["click_loop_start_percent"],
+        "click_loop_end_percent": plan["click_loop_end_percent"],
+        "stem_loop_start_percent": plan["stem_loop_start_percent"],
+        "stem_loop_end_percent": plan["stem_loop_end_percent"],
         "sample_rate": plan["sample_rate"],
         "channels": plan["channels"],
-        "loop_start_percent": plan["loop_start_percent"],
-        "loop_end_percent": plan["loop_end_percent"],
         "files": files,
         "updated_utc": _utc_now(),
     }
     sets[key] = entry
-    print("Assembled %s set: %s (%d files, %d frames each: guard %d + lead-in %d + music %d; loop %.9f-%.1f%%)" % (
-        key, set_dir, len(files), plan["total_frames"], plan["guard_frames"], plan["leadin_frames"],
-        plan["music_frames"], plan["loop_start_percent"], plan["loop_end_percent"]))
+    print("Assembled %s set: %s click file and shared full stems (click %d frames, stems %d frames, "
+          "pre-roll %.6f s, click loop %.9f-%.1f%%, stem loop %.9f-%.9f%%)" % (
+              key, set_dir, plan["click_frames"], plan["stem_frames"], plan["pre_roll_seconds"],
+              plan["click_loop_start_percent"], plan["click_loop_end_percent"],
+              plan["stem_loop_start_percent"], plan["stem_loop_end_percent"]))
     return entry
-
 
 def _stem_cycler_missing(info):
     """Return what the installed Stem Cycler lacks for the one-switch board."""
     if not isinstance(info, dict) or not info.get("valid") or not info.get("binary"):
         return ["valid binary"]
     missing = []
-    control = (info.get("ports") or {}).get("control") or {}
+    ports = info.get("ports") or {}
+    control = ports.get("control") or {}
+    cv = ports.get("cv") or {}
     inputs = {p.get("symbol") for p in (control.get("input") or []) if isinstance(p, dict)}
     outputs = {p.get("symbol") for p in (control.get("output") or []) if isinstance(p, dict)}
+    outputs.update(p.get("symbol") for p in (cv.get("output") or []) if isinstance(p, dict))
     if "state" not in outputs:
         missing.append("port state")
-    for symbol in ("flip_bass", "flip_drums", "flip_vocals"):
+    for symbol in ("stem_run", "stem_seek", "click_loop_cv"):
+        if symbol not in outputs:
+            missing.append("port %s" % symbol)
+    for symbol in ("flip_bass", "flip_drums", "flip_vocals", "pre_roll", "snapshot", "click_loop"):
         if symbol not in inputs:
             missing.append("port %s" % symbol)
     version = str(info.get("version") or "").strip()
-    if version not in ("1.2", "1.2.0"):
-        missing.append("version 1.2.0 (got %r)" % version)
+    if version not in ("1.4", "1.4.0"):
+        missing.append("version 1.4.0 (got %r)" % version)
     gui = info.get("gui") or {}
     for key in ("resourcesDirectory", "iconTemplate", "settingsTemplate", "javascript", "stylesheet"):
         if not str(gui.get(key) or "").strip():
@@ -5316,8 +5428,9 @@ def _rehearsal_cv_maps(mode="enabled"):
     maps = []
     for source_sym, label, instance, port, minimum, maximum, value in REHEARSAL_CV_MAPS:
         # Only the players' Enabled port falls back to bypass; the announcer's
-        # own run input stays on run in both modes.
-        target_port = ":bypass" if mode == "bypass" and source_sym == "run" and port == "enabled" else port
+        # own run input stays on run in both modes. The click player follows
+        # run and the three stems follow stem_run.
+        target_port = ":bypass" if mode == "bypass" and port == "enabled" else port
         maps.append((source_sym, label, instance, target_port, minimum, maximum, value))
     return tuple(maps)
 
@@ -5371,14 +5484,14 @@ def _setup_rehearsal_cv(base, opener):
                     uri, status, body[:200].decode("utf-8", "replace")))
             registered.add(uri)
     for source_sym, label, instance, port, minimum, maximum, value in _rehearsal_cv_maps("enabled"):
-        if source_sym == "run":
+        if port == "enabled":
             continue
         ok, detail = _post_rehearsal_cv_map(base, opener, source_sym, label, instance, port,
                                             minimum, maximum, value)
         if not ok:
             raise PipelineError("could not map /cv/graph/cycler/%s to %s/%s: %s" % (
                 source_sym, instance, port, detail))
-    enabled_runs = [m for m in _rehearsal_cv_maps("enabled") if m[0] == "run"]
+    enabled_runs = [m for m in _rehearsal_cv_maps("enabled") if m[3] == "enabled"]
     mapped_runs = []
     refused = None
     for mapping in enabled_runs:
@@ -5397,7 +5510,7 @@ def _setup_rehearsal_cv(base, opener):
         _unaddress_rehearsal_cv(base, opener, source_sym, label, instance, port,
                                 minimum, maximum, value)
     for source_sym, label, instance, port, minimum, maximum, value in _rehearsal_cv_maps("bypass"):
-        if source_sym != "run":
+        if port != ":bypass":
             continue
         ok, detail = _post_rehearsal_cv_map(base, opener, source_sym, label, instance, port,
                                             minimum, maximum, value)
@@ -5517,9 +5630,11 @@ def _configure_rehearsal_player(sender, observer, role, instance, targets, loop_
 
 
 def _wait_rehearsal_files_loaded(base, entry, timeout=30.0):
-    frames = int(entry.get("total_frames") or 0)
     rate = float(entry.get("sample_rate") or 44100.0)
-    seconds = frames / rate if frames else 0.0
+    expected = {}
+    for name, _instance in REHEARSAL_PLAYERS:
+        frames = _rehearsal_role_frames(entry, name)
+        expected[name] = (frames, (frames / rate if frames else 0.0))
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
@@ -5530,7 +5645,8 @@ def _wait_rehearsal_files_loaded(base, entry, timeout=30.0):
             continue
         lengths = {}
         ready = True
-        for name in ("drums", "bass", "vocals", "click"):
+        for name, _instance in REHEARSAL_PLAYERS:
+            frames, seconds = expected[name]
             value = ((live.get("players") or {}).get(name, {}).get("outputs") or {}).get("length")
             lengths[name] = value
             if value is None or float(value) <= 0:
@@ -5545,9 +5661,9 @@ def _wait_rehearsal_files_loaded(base, entry, timeout=30.0):
             return lengths
         last = lengths
         time.sleep(0.25)
-    raise PipelineError("player files did not finish loading for %r within %.0fs: %r (expected %.3fs or %d frames)" % (
-        entry.get("snapshot_name"), timeout, last, seconds, frames))
-
+    raise PipelineError("player files did not finish loading for %r within %.0fs: %r (expected %r)" % (
+        entry.get("snapshot_name"), timeout, last,
+        {name: round(expected[name][1], 3) for name in expected}))
 
 def _wait_rehearsal_player_lengths(base, targets=None, timeout=30.0, stable_seconds=0.8):
     deadline = time.time() + timeout
@@ -5577,20 +5693,15 @@ def _wait_rehearsal_player_lengths(base, targets=None, timeout=30.0, stable_seco
                 break
         last = lengths
         if ready:
-            values = [float(v) for v in lengths.values()]
-            if max(values) - min(values) <= max(0.05, max(values) * 0.002):
-                if previous and all(abs(float(lengths[name]) - previous[name]) <= max(
-                        0.05, previous[name] * 0.002) for name in lengths):
-                    if stable_since is None:
-                        stable_since = time.time()
-                    elif time.time() - stable_since >= stable_seconds:
-                        return {name: float(value) for name, value in lengths.items()}
-                else:
-                    stable_since = None
-                previous = {name: float(value) for name, value in lengths.items()}
+            if previous and all(abs(float(lengths[name]) - previous[name]) <= max(
+                    0.05, previous[name] * 0.002) for name in lengths):
+                if stable_since is None:
+                    stable_since = time.time()
+                elif time.time() - stable_since >= stable_seconds:
+                    return {name: float(value) for name, value in lengths.items()}
             else:
                 stable_since = None
-                previous = None
+            previous = {name: float(value) for name, value in lengths.items()}
         else:
             stable_since = None
             previous = None
@@ -5600,14 +5711,19 @@ def _wait_rehearsal_player_lengths(base, targets=None, timeout=30.0, stable_seco
 
 def _settle_rehearsal_player_settings(base, sender, observer, entry, cv_mode,
                                       stable_seconds=1.2, timeout=30.0, expected_seconds=None):
-    frames = int(entry.get("total_frames") or 0)
     rate = float(entry.get("sample_rate") or 44100.0)
-    if expected_seconds is not None:
-        seconds = float(expected_seconds)
-    else:
-        seconds = frames / rate if frames else 0.0
-    expected_loop = float(entry["loop_start_percent"])
-    expected_end = float(entry["loop_end_percent"])
+    expected = {}
+    for name, _instance in REHEARSAL_PLAYERS:
+        frames = _rehearsal_role_frames(entry, name)
+        if isinstance(expected_seconds, dict) and expected_seconds.get(name) is not None:
+            seconds = float(expected_seconds[name])
+        elif expected_seconds is not None and not isinstance(expected_seconds, dict):
+            seconds = float(expected_seconds)
+        else:
+            seconds = frames / rate if frames else 0.0
+        loop_start, loop_end = _rehearsal_role_loop(entry, name)
+        expected[name] = {"frames": frames, "seconds": seconds,
+                          "loop_start": loop_start, "loop_end": loop_end}
     deadline = time.time() + timeout
     stable_since = None
     last = None
@@ -5621,7 +5737,8 @@ def _settle_rehearsal_player_settings(base, sender, observer, entry, cv_mode,
         lengths_ok = True
         params_ok = True
         last = {}
-        for name in ("drums", "bass", "vocals", "click"):
+        for name, _instance in REHEARSAL_PLAYERS:
+            want = expected[name]
             player = (live.get("players") or {}).get(name) or {}
             outputs = player.get("outputs") or {}
             ports = player.get("ports") or {}
@@ -5633,13 +5750,15 @@ def _settle_rehearsal_player_settings(base, sender, observer, entry, cv_mode,
                 lengths_ok = False
             else:
                 got = float(value)
-                if not ((seconds > 0 and abs(got - seconds) <= max(0.05, seconds * 0.002)) or
-                        (frames > 0 and abs(got - frames) <= max(2.0, frames * 0.002))):
+                if not ((want["seconds"] > 0 and abs(got - want["seconds"]) <= max(
+                            0.05, want["seconds"] * 0.002)) or
+                        (want["frames"] > 0 and abs(got - want["frames"]) <= max(
+                            2.0, want["frames"] * 0.002))):
                     lengths_ok = False
             try:
-                if abs(float(ports.get("loop_start")) - expected_loop) > 0.0005:
+                if abs(float(ports.get("loop_start")) - want["loop_start"]) > 0.0005:
                     params_ok = False
-                if abs(float(ports.get("loop_end")) - expected_end) > 0.0005:
+                if abs(float(ports.get("loop_end")) - want["loop_end"]) > 0.0005:
                     params_ok = False
                 if abs(float(ports.get("volume")) - 100.0) > 0.6:
                     params_ok = False
@@ -5658,13 +5777,13 @@ def _settle_rehearsal_player_settings(base, sender, observer, entry, cv_mode,
         else:
             stable_since = None
             if lengths_ok:
-                for _role, instance in REHEARSAL_PLAYERS:
+                for role, instance in REHEARSAL_PLAYERS:
+                    loop_start, loop_end = _rehearsal_role_loop(entry, role)
                     _apply_rehearsal_player_settings(
-                        sender, observer, instance, expected_loop, expected_end, cv_mode)
+                        sender, observer, instance, loop_start, loop_end, cv_mode)
         time.sleep(0.25)
     raise PipelineError("player settings did not settle for %r within %.0fs: %r" % (
         entry.get("snapshot_name"), timeout, last))
-
 
 def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_levels, opener, cv_mode="enabled", timeout=900):
     url = base + "/pedalboard/pack_bundle/?bundlepath=" + urllib.parse.quote(bundle, safe="/")
@@ -5784,9 +5903,10 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
             # its stored value and derives it from bypassed, and in enabled CV
             # mode the run CV map drives it at runtime. Only bypassed is fixed
             # in the stored snapshot (False for enabled CV, True for fallback).
+            loop_start, loop_end = _rehearsal_role_loop(entry, name)
             for sym, want in (("host_sync", 0.0), ("loop_mode", 1.0), ("keep_loop_on_track", 0.0),
-                              ("loop_start", entry["loop_start_percent"]),
-                              ("loop_end", entry["loop_end_percent"]),
+                              ("loop_start", loop_start),
+                              ("loop_end", loop_end),
                               ("seek", 100.0), ("volume", 100.0)):
                 got = ports.get(sym)
                 if got is None or abs(float(got) - float(want)) > 0.0005:
@@ -5796,10 +5916,25 @@ def _verify_rehearsal_bundle(base, bundle, expected_sets, nam_target, base_nam_l
             if pdata.get("bypassed") is not expected_bypass:
                 problems.append("snapshot %r %s bypassed is %r, expected %r for %s CV mode" % (
                     title, name, pdata.get("bypassed"), expected_bypass, cv_mode))
-        if len(set(loop_values.values())) > 1:
-            problems.append("snapshot %r players disagree on loop points: %r" % (title, loop_values))
+        # The click file owns its own pre-roll loop point while the three
+        # stems share one loop point in the full-length export.
         cdata = data.get("cycler") or {}
         cports = cdata.get("ports") or {}
+        want_pre_roll = _rehearsal_entry_pre_roll(entry)
+        got_pre_roll = cports.get("pre_roll")
+        if got_pre_roll is None or abs(float(got_pre_roll) - want_pre_roll) > 0.0005:
+            problems.append("snapshot %r cycler pre_roll is %r, expected %r" % (
+                title, got_pre_roll, want_pre_roll))
+        want_click_loop = _rehearsal_role_loop(entry, "click")[0]
+        got_click_loop = cports.get("click_loop")
+        if got_click_loop is None or abs(float(got_click_loop) - want_click_loop) > 0.0005:
+            problems.append("snapshot %r cycler click_loop is %r, expected %r" % (
+                title, got_click_loop, want_click_loop))
+        want_snapshot = int(entry.get("snapshot_token") or 0)
+        got_snapshot = cports.get("snapshot")
+        if got_snapshot is None or int(round(float(got_snapshot))) != want_snapshot:
+            problems.append("snapshot %r cycler snapshot is %r, expected %r" % (
+                title, got_snapshot, want_snapshot))
         if "tag" not in cports or int(round(float(cports["tag"]))) != int(entry["tag"]):
             problems.append("snapshot %r cycler tag is %r, expected %r" % (title, cports.get("tag"), entry["tag"]))
         if "next" not in cports or abs(float(cports["next"]) - 0.5) > 0.0005:
@@ -5929,17 +6064,31 @@ def _settle_snapshot_zero_after_load(base, owner, cv_mode):
     time.sleep(0.5)
     try:
         expected_seconds = None
-        if int(owner.get("total_frames") or 0) > 0:
+        if any(_rehearsal_role_frames(owner, role) > 0 for role, _inst in REHEARSAL_PLAYERS):
             _wait_rehearsal_files_loaded(base, owner)
         else:
             lengths = _wait_rehearsal_player_lengths(base, targets=owner.get("targets"))
-            expected_seconds = lengths.get("drums")
-        for _role, instance in REHEARSAL_PLAYERS:
+            expected_seconds = lengths
+        # The click loop CV map drives loop_start from this cycler input, so
+        # write it before applying and settling the players.
+        _modui_param_set(
+            sender, observer, STEM_CYCLER_INSTANCE + "/click_loop",
+            _rehearsal_role_loop(owner, "click")[0])
+        for role, instance in REHEARSAL_PLAYERS:
+            loop_start, loop_end = _rehearsal_role_loop(owner, role)
             _apply_rehearsal_player_settings(
-                sender, observer, instance,
-                owner["loop_start_percent"], owner["loop_end_percent"], cv_mode)
+                sender, observer, instance, loop_start, loop_end, cv_mode)
         _settle_rehearsal_player_settings(
             base, sender, observer, owner, cv_mode, expected_seconds=expected_seconds)
+        pre_roll = owner.get("pre_roll_seconds")
+        if pre_roll is not None:
+            _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/pre_roll", float(pre_roll))
+        _modui_param_set(
+            sender, observer, STEM_CYCLER_INSTANCE + "/click_loop",
+            _rehearsal_role_loop(owner, "click")[0])
+        snapshot_token = owner.get("snapshot_token")
+        if snapshot_token is not None:
+            _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/snapshot", float(snapshot_token))
         _park_cycler_flips(sender, observer)
         _modui_param_set(sender, observer, ANNOUNCER_INSTANCE + "/:bypass", 0)
         _modui_param_set(sender, observer, ANNOUNCER_INSTANCE + "/volume", ANNOUNCER_VOLUME)
@@ -5979,11 +6128,17 @@ def _snapshot_zero_owner(base, bundle, snapshots, entries, opener):
         return None
     for entry in entries:
         if entry.get("snapshot_name") == name:
+            loops = {role: _rehearsal_role_loop(entry, role) for role, _inst in REHEARSAL_PLAYERS}
+            frames = {role: _rehearsal_role_frames(entry, role) for role, _inst in REHEARSAL_PLAYERS}
             return {
                 "snapshot_name": name,
-                "loop_start_percent": float(entry["loop_start_percent"]),
-                "loop_end_percent": float(entry["loop_end_percent"]),
-                "total_frames": int(entry.get("total_frames") or 0),
+                "loops": loops,
+                "frames": frames,
+                "loop_start_percent": loops["drums"][0],
+                "loop_end_percent": loops["drums"][1],
+                "total_frames": frames["drums"],
+                "pre_roll_seconds": _rehearsal_entry_pre_roll(entry),
+                "snapshot_token": int(entry.get("snapshot_token") or 0),
                 "sample_rate": float(entry.get("sample_rate") or 44100.0),
                 "tag": entry.get("tag"),
                 "targets": dict(entry.get("targets") or {}),
@@ -5994,8 +6149,7 @@ def _snapshot_zero_owner(base, bundle, snapshots, entries, opener):
     snap = next((item for item in snaps if item.get("name") == name), snaps[0])
     data = snap.get("data") or {}
     paths = {}
-    loop_start = None
-    loop_end = None
+    loops = {}
     for role, _instance in REHEARSAL_PLAYERS:
         pdata = data.get(role) or {}
         raw = ((pdata.get("parameters") or {}).get(AUDIOFILE_PATH_PARAM))
@@ -6004,19 +6158,26 @@ def _snapshot_zero_owner(base, bundle, snapshots, entries, opener):
         elif raw is not None:
             paths[role] = raw
         ports = pdata.get("ports") or {}
-        if loop_start is None and ports.get("loop_start") is not None:
-            loop_start = float(ports["loop_start"])
-        if loop_end is None and ports.get("loop_end") is not None:
-            loop_end = float(ports["loop_end"])
-    if loop_start is None or loop_end is None:
+        if ports.get("loop_start") is not None and ports.get("loop_end") is not None:
+            loops[role] = (float(ports["loop_start"]), float(ports["loop_end"]))
+    if len(loops) != len(REHEARSAL_PLAYERS):
         raise PipelineError("snapshot 0 %r lacks stored player loop points" % name)
-    tag_raw = ((data.get("cycler") or {}).get("ports") or {}).get("tag")
+    cycler_ports = (data.get("cycler") or {}).get("ports") or {}
+    tag_raw = cycler_ports.get("tag")
     tag = int(round(float(tag_raw))) if tag_raw is not None else None
+    pre_roll_raw = cycler_ports.get("pre_roll")
+    pre_roll = float(pre_roll_raw) if pre_roll_raw is not None else 0.0
+    snapshot_raw = cycler_ports.get("snapshot")
+    snapshot_token = int(round(float(snapshot_raw))) if snapshot_raw is not None else 0
     return {
         "snapshot_name": name,
-        "loop_start_percent": loop_start,
-        "loop_end_percent": loop_end,
+        "loops": loops,
+        "frames": {role: 0 for role, _inst in REHEARSAL_PLAYERS},
+        "loop_start_percent": loops["drums"][0],
+        "loop_end_percent": loops["drums"][1],
         "total_frames": 0,
+        "pre_roll_seconds": pre_roll,
+        "snapshot_token": snapshot_token,
         "sample_rate": 44100.0,
         "tag": tag,
         "targets": paths,
@@ -6050,9 +6211,32 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
         current_before = "" if prior_before == current_before else prior_before
         print("Rehearsal Backing was already current; preserving previous board %s" % (current_before or "(none)"))
     backups_dir = getattr(args, "backups_dir", None) or DEFAULT_BACKUPS_DIR
-    backup = _run_fresh_backup(hostname, backups_dir)
-    print("Fresh backup before deploy: %s (boards %d, archive sha256 %s)" % (
-        backup["dir"], backup["boards"], backup["archive_sha256"]))
+    reuse_backup = getattr(args, "reuse_backup", None)
+    if reuse_backup:
+        backup_dir = os.path.abspath(reuse_backup)
+        manifest_path = os.path.join(backup_dir, "backup-manifest.json")
+        archive_path = os.path.join(backup_dir, "pistomp_backup.zip")
+        if not os.path.isfile(manifest_path) or not os.path.isfile(archive_path):
+            raise PipelineError("--reuse-backup %s lacks backup-manifest.json or pistomp_backup.zip" % backup_dir)
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        archive_sha = _sha256_file(archive_path)
+        if manifest.get("restore_archive", {}).get("sha256") != archive_sha:
+            raise PipelineError("--reuse-backup %s archive sha256 does not match its manifest" % backup_dir)
+        backup = {
+            "dir": backup_dir,
+            "manifest": manifest_path,
+            "archive": archive_path,
+            "archive_sha256": archive_sha,
+            "created_utc": manifest.get("created_utc"),
+            "boards": len((manifest.get("boards") or {}).get("all") or []),
+        }
+        print("Reusing verified backup before deploy: %s (boards %d, archive sha256 %s)" % (
+            backup["dir"], backup["boards"], backup["archive_sha256"]))
+    else:
+        backup = _run_fresh_backup(hostname, backups_dir)
+        print("Fresh backup before deploy: %s (boards %d, archive sha256 %s)" % (
+            backup["dir"], backup["boards"], backup["archive_sha256"]))
     created_new = False
     bundle = board.get("bundle") if board else None
     cycler = None
@@ -6070,16 +6254,24 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
         nam_target = USER_FILES + "/" + NAM_FOLDER + "/" + os.path.basename(nam_path)
         uploads["nam"] = _upload_user_file(file_base, NAM_FOLDER, nam_path, opener)[0]
         set_targets = []
+        uploaded_files = {}
+        for token, entry in enumerate(sets, start=1):
+            entry["snapshot_token"] = token
         for entry in sets:
             targets = {}
             for role, info in entry["files"].items():
                 local = os.path.join(song_dir, info["path"])
-                action = _upload_user_file(file_base, AUDIO_FOLDER, local, opener)[0]
-                uploads[info["file"]] = action
-                targets[role] = USER_FILES + "/" + AUDIO_FOLDER + "/" + info["file"]
+                filename = info["file"]
+                if filename not in uploaded_files:
+                    action = _upload_user_file(
+                        file_base, AUDIO_FOLDER, local, opener, target_name=filename)[0]
+                    uploaded_files[filename] = (role, action)
+                    uploads[filename] = action
+                targets[role] = USER_FILES + "/" + AUDIO_FOLDER + "/" + filename
             set_targets.append((entry, targets))
         print("Uploads: NAM %s; audio %s" % (uploads.get("nam"), ", ".join(
-            "%s=%s" % (entry["key"], uploads.get(entry["files"]["drums"]["file"])) for entry, _ in set_targets)))
+            "%s(%s)=%s" % (filename, role, action)
+            for filename, (role, action) in uploaded_files.items())))
         announcer_present = False
         if existing_board:
             if board.get("broken"):
@@ -6186,16 +6378,29 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
                 _modui_patch_set(sender, observer, NAM_INSTANCE, NAM_MODEL_PARAM, nam_target)
                 _modui_param_set(sender, observer, NAM_INSTANCE + "/input_level", base_levels["input_level"])
                 _modui_param_set(sender, observer, NAM_INSTANCE + "/output_level", base_levels["output_level"])
+                _modui_param_set(
+                    sender, observer, STEM_CYCLER_INSTANCE + "/click_loop",
+                    _rehearsal_role_loop(entry, "click")[0])
                 for role, instance in REHEARSAL_PLAYERS:
+                    loop_start, loop_end = _rehearsal_role_loop(entry, role)
                     _configure_rehearsal_player(
                         sender, observer, role, instance, targets,
-                        entry["loop_start_percent"], entry["loop_end_percent"], cv_mode)
+                        loop_start, loop_end, cv_mode)
                 _wait_rehearsal_files_loaded(base, entry)
                 for role, instance in REHEARSAL_PLAYERS:
+                    loop_start, loop_end = _rehearsal_role_loop(entry, role)
                     _apply_rehearsal_player_settings(
-                        sender, observer, instance,
-                        entry["loop_start_percent"], entry["loop_end_percent"], cv_mode)
+                        sender, observer, instance, loop_start, loop_end, cv_mode)
                 _settle_rehearsal_player_settings(base, sender, observer, entry, cv_mode)
+                _modui_param_set(
+                    sender, observer, STEM_CYCLER_INSTANCE + "/pre_roll",
+                    _rehearsal_entry_pre_roll(entry))
+                _modui_param_set(
+                    sender, observer, STEM_CYCLER_INSTANCE + "/click_loop",
+                    _rehearsal_role_loop(entry, "click")[0])
+                _modui_param_set(
+                    sender, observer, STEM_CYCLER_INSTANCE + "/snapshot",
+                    float(entry["snapshot_token"]))
                 _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/tag", float(song_tag))
                 time.sleep(0.25)
                 _modui_param_set(sender, observer, STEM_CYCLER_INSTANCE + "/next", 0.5)
@@ -6299,6 +6504,36 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
         print("Verified Rehearsal Backing bundle: TTL %s; snapshots %s; CV mode %s; CV ports %s; MIDI %s" % (
             verified["ttl_name"], verified["snapshot_names"], verified["cv_mode"],
             ", ".join(verified["cycler_cv_maps"]), verified["midi_binding"]))
+        previous_deploy = rehearsal.get("deploy") or {}
+        keep_names = set(uploaded_files) | {os.path.basename(nam_path)}
+        song_prefix = clean_name(song_title) + " - rehearsal"
+        try:
+            live_audio = _list_user_files(file_base, AUDIO_FOLDER, opener)
+        except PipelineError as e:
+            print("Could not list Audio Tracks for old rehearsal cleanup: %s" % e)
+            live_audio = []
+        candidates = set(live_audio)
+        candidates.update((previous_deploy.get("uploads") or {}).keys())
+        stale_uploads = sorted(
+            filename for filename in candidates
+            if filename not in keep_names and (
+                filename.endswith(".flac") or filename.endswith(".wav"))
+            and filename.startswith(song_prefix + " -")
+        )
+        removed_uploads = []
+        pending_removals = []
+        if getattr(args, "prune_old_uploads", False):
+            for filename in stale_uploads:
+                _delete_user_file(file_base, AUDIO_FOLDER, filename, opener)
+                removed_uploads.append(filename)
+        else:
+            pending_removals = stale_uploads
+        if removed_uploads:
+            print("Removed %d superseded rehearsal uploads: %s" % (
+                len(removed_uploads), ", ".join(removed_uploads)))
+        elif pending_removals:
+            print("Kept %d earlier rehearsal uploads until live verification; rerun with --prune-old-uploads to remove them" % (
+                len(pending_removals)))
         restored = None
         if current_before and current_before != bundle:
             _load_board(base, current_before, opener)
@@ -6311,6 +6546,8 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
             "cycler": cycler,
             "announcer": announcer,
             "uploads": uploads,
+            "removed_uploads": removed_uploads,
+            "pending_removals": pending_removals,
             "nam_target": nam_target,
             "snapshots": snapshot_results,
             "song_tag": song_tag,
@@ -6352,6 +6589,39 @@ def cmd_rehearsal(args):
     base, file_base, hostname = _pistomp_hosts(args)
     opener = _opener()
     dry = bool(getattr(args, "dry_run", False))
+    if getattr(args, "prune_uploads_only", False):
+        rehearsal = state.setdefault("rehearsal", {})
+        deploy = rehearsal.get("deploy") or {}
+        keep_names = set()
+        for entry in (rehearsal.get("sets") or {}).values():
+            for info in (entry.get("files") or {}).values():
+                if info.get("file"):
+                    keep_names.add(info["file"])
+        nam_target = deploy.get("nam_target") or ""
+        if nam_target:
+            keep_names.add(os.path.basename(nam_target))
+        song_prefix = clean_name(song_title) + " - rehearsal"
+        live_audio = _list_user_files(file_base, AUDIO_FOLDER, opener)
+        stale = sorted(
+            filename for filename in live_audio
+            if filename not in keep_names and (
+                filename.endswith(".flac") or filename.endswith(".wav"))
+            and filename.startswith(song_prefix + " -"))
+        if dry:
+            print("dry-run: would remove %d stale rehearsal uploads: %s" % (len(stale), ", ".join(stale)))
+            return {"dry_run": True, "stale_uploads": stale}
+        removed = []
+        for filename in stale:
+            _delete_user_file(file_base, AUDIO_FOLDER, filename, opener)
+            removed.append(filename)
+        removed_all = sorted(set((deploy.get("removed_uploads") or []) + removed))
+        deploy["removed_uploads"] = removed_all
+        deploy["pending_removals"] = []
+        deploy["pruned_utc"] = _utc_now()
+        rehearsal["deploy"] = deploy
+        _save_state(song_dir, state)
+        print("Removed %d stale rehearsal uploads: %s" % (len(removed), ", ".join(removed)))
+        return {"removed_uploads": removed, "kept": sorted(keep_names)}
     if getattr(args, "rollback", False):
         deploy = (state.get("rehearsal") or {}).get("deploy") or {}
         target = getattr(args, "rollback_board", None) or deploy.get("current_before")
@@ -6420,8 +6690,15 @@ def cmd_rehearsal(args):
     _save_state(song_dir, state)
     print("Saved rehearsal assembly state to %s" % _state_path(song_dir))
     deploy = _deploy_rehearsal(song_dir, song_title, state, entries, args, nam_path, base, file_base, hostname, opener)
+    sets = rehearsal.setdefault("sets", {})
+    if not getattr(args, "section", None):
+        built_keys = {entry["key"] for entry in entries}
+        for key in list(sets.keys()):
+            if key not in built_keys:
+                old_entry = sets.get(key) or {}
+                if old_entry.get("song") in (None, song_title):
+                    del sets[key]
     for entry in entries:
-        sets = rehearsal.setdefault("sets", {})
         sets[entry["key"]] = entry
     rehearsal["deploy"] = deploy
     rehearsal["nam_levels"] = deploy.get("nam_levels")
@@ -6704,6 +6981,9 @@ def main(argv=None):
     q.add_argument("--section", action="append", default=[], help="Section name from sections.json; omit to build every section in start order")
     q.add_argument("--sections", help="Path to sections.json (default: song folder's sections.json)")
     q.add_argument("--nam", help="Amp capture .nam file (default: from pistomp.txt or practice.json)")
+    q.add_argument("--reuse-backup", help="Verified existing backup directory to record instead of creating a fresh backup before deploy")
+    q.add_argument("--prune-old-uploads", action="store_true", help="Remove earlier rehearsal audio uploads for this song after the bundle verifies; run after live verification")
+    q.add_argument("--prune-uploads-only", action="store_true", help="Remove earlier rehearsal audio uploads for this song without rebuilding or redeploying; run after live verification")
     q.add_argument("--cycler-bundle", help="Stem Cycler aarch64 bundle archive when not already installed")
     q.add_argument("--announcer-bundle", help="Stem Announcer aarch64 bundle archive when not already installed")
     q.add_argument("--ffmpeg", help="ffmpeg executable for FLAC assembly")

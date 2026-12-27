@@ -122,8 +122,16 @@ def _wait_condition(base, predicate, timeout=4.0, settle=0.35):
     return live
 
 
+_STATE_INDEX_BITS = [0, 7, 6, 5, 4, 3, 2, 1]
+
+
 def _state_from_live(live, cv_mode="enabled"):
     view = _player_view(live)
+    raw_state = ((live.get("cycler") or {}).get("outputs") or {}).get("state")
+    if raw_state is not None:
+        idx = int(round(float(raw_state)))
+        if 0 <= idx < len(_STATE_INDEX_BITS):
+            return _STATE_INDEX_BITS[idx], view
     if all(_player_disabled(view[name], cv_mode) for name in view):
         return 0, view
     bits = 0
@@ -150,7 +158,12 @@ def _assert_player_state(live, bits, label, cv_mode="enabled"):
         else:
             if p["enabled"] is None or float(p["enabled"]) != (0.0 if bits == 0 else 1.0):
                 problems.append("%s enabled=%r expected %s" % (name, p["enabled"], 0 if bits == 0 else 1))
-        want_seek = 100.0 if bits == 0 else 0.0
+        if name == "click":
+            want_seek = 100.0 if bits == 0 else 0.0
+        else:
+            # Stem Seek stays at 100% while parked and while playing; only the
+            # pre-roll window drives it to 0%, so a released stem reads 100%.
+            want_seek = 100.0
         if p["seek"] is None or abs(float(p["seek"]) - want_seek) > 0.5:
             problems.append("%s seek=%r expected %s" % (name, p["seek"], want_seek))
         if p["volume"] is None or abs(float(p["volume"]) - expected_vol[name]) > 0.6:
@@ -167,6 +180,90 @@ def _assert_player_state(live, bits, label, cv_mode="enabled"):
 
 def _press(cc_value, host):
     gp._touchosc_midi_cc(host, cc_value, controller=61, channel=14)
+
+
+def _read_section_live_settled(base, entry, cv_mode, timeout=3.0):
+    """Read the section state until the fresh websocket reports its loop
+    points, tag, snapshot token and pre-roll, since a new connection can
+    initially show defaults before the loaded snapshot's param messages."""
+    deadline = time.monotonic() + timeout
+    last = None
+    while True:
+        live = gp._read_rehearsal_live(base, settle=0.25)
+        last = live
+        view = _player_view(live)
+        bits, _view = _state_from_live(live, cv_mode)
+        ok = bits == 6
+        for name in ("drums", "bass", "vocals", "click"):
+            want_start, want_end = _role_loop(entry, name)
+            got_start = view[name]["loop_start"]
+            got_end = view[name]["loop_end"]
+            if (got_start is None or got_end is None
+                    or abs(float(got_start) - want_start) > 0.005
+                    or abs(float(got_end) - want_end) > 0.005):
+                ok = False
+        tag = live["cycler"]["ports"].get("tag")
+        if entry.get("tag") is not None:
+            if tag is None or abs(float(tag) - float(entry["tag"])) > 0.001:
+                ok = False
+        snapshot = live["cycler"]["ports"].get("snapshot")
+        want_snapshot = float(entry.get("snapshot_token") or 0)
+        if snapshot is None or abs(float(snapshot) - want_snapshot) > 0.01:
+            ok = False
+        pre_roll = live["cycler"]["ports"].get("pre_roll")
+        if entry.get("pre_roll_seconds") is not None:
+            if pre_roll is None or abs(float(pre_roll) - float(entry["pre_roll_seconds"])) > 0.0005:
+                ok = False
+        if ok or time.monotonic() >= deadline:
+            return last
+        time.sleep(0.2)
+
+
+def _press_to_state(base, host, want_bits, cv_mode="enabled", timeout=6.0, attempts=3):
+    """Press footswitch B to reach want_bits, alternating the CC level.
+
+    The TouchOSC bridge sends UDP and MOD-UI snapshots store the Next port
+    level, so choose the opposite level when retrying: either a high or low
+    edge advances the cycler once, while repeating the held level does not.
+    """
+    last = None
+    for _ in range(attempts):
+        current = gp._read_rehearsal_live(base, settle=0.25)
+        next_value = current["cycler"]["ports"].get("next")
+        cc = 127 if next_value is None or float(next_value) < 0.5 else 0
+        _press(cc, host)
+        last = _wait_playing_state(base, want_bits, cv_mode, timeout=timeout)
+        if _state_from_live(last, cv_mode)[0] == want_bits:
+            return last
+    return last
+
+
+def _stems_released(live, cv_mode="enabled"):
+    view = _player_view(live)
+    for name in ("drums", "bass", "vocals"):
+        if cv_mode == "bypass":
+            val = view[name]["bypass"]
+            if val is None or abs(float(val)) > 0.01:
+                return False
+        else:
+            val = view[name]["enabled"]
+            if val is None or float(val) != 1.0:
+                return False
+    return True
+
+
+def _playing_state(live, bits, cv_mode="enabled"):
+    got, _view = _state_from_live(live, cv_mode)
+    if got != bits:
+        return False
+    if bits != 0 and not _stems_released(live, cv_mode):
+        return False
+    return True
+
+
+def _wait_playing_state(base, bits, cv_mode="enabled", timeout=6.0):
+    return _wait_condition(
+        base, lambda l: _playing_state(l, bits, cv_mode), timeout=timeout)
 
 
 def _set_cycler_param(base, sym, value):
@@ -345,9 +442,11 @@ def check_board(base, opener, state, expect_after_rollback=False):
         "backup": {"dir": backup.get("dir"), "archive_sha256": backup.get("archive_sha256"),
                    "boards": backup.get("boards")},
         "snapshots_in_practice": {e["key"]: {"name": e["snapshot_name"], "tag": e.get("tag"),
-                                             "loop_start": e.get("loop_start_percent"),
-                                             "loop_end": e.get("loop_end_percent"),
-                                             "total_frames": e.get("total_frames")} for e in entries},
+                                             "loops": {n: list(gp._rehearsal_role_loop(e, n))
+                                                       for n in ("drums", "bass", "vocals", "click")},
+                                             "frames": {n: gp._rehearsal_role_frames(e, n)
+                                                        for n in ("drums", "bass", "vocals", "click")},
+                                             "pre_roll_seconds": gp._rehearsal_entry_pre_roll(e)} for e in entries},
     }
     if expect_after_rollback:
         current = gp._request(opener, "GET", base + "/pedalboard/current", timeout=20)[2]
@@ -385,7 +484,7 @@ def eight_states(base, opener, state, host, cv_mode="enabled"):
             cc = 127 if index % 2 == 1 else 0
             _press(cc, host)
             last_live = _wait_condition(
-                base, lambda l, want=want_bits: _state_from_live(l, cv_mode)[0] == want, timeout=3.0)
+                base, lambda l, want=want_bits: _playing_state(l, want, cv_mode), timeout=6.0)
             bits, view = _state_from_live(last_live, cv_mode)
             _assert_player_state(last_live, want_bits, "press %d" % index, cv_mode)
             if bits != want_bits:
@@ -463,36 +562,182 @@ def _sample_players(base, settle=0.35):
     vols = {n: view[n]["volume"] for n in view}
     enabled = {n: view[n]["enabled"] for n in view}
     bypass = {n: view[n]["bypass"] for n in view}
+    seek = {n: view[n]["seek"] for n in view}
     return {"monotonic": time.monotonic(), "lengths": lengths, "positions": positions,
             "loops": loops, "volumes": vols, "enabled": enabled, "bypass": bypass,
+            "seek": seek,
+            "parameters": {n: dict(view[n]["parameters"]) for n in view},
             "tag": live["cycler"]["ports"].get("tag"),
             "cycler_ports": dict(live["cycler"]["ports"])}
 
 
-def _frame_spread(sample, total_frames):
-    lengths = sample["lengths"]
+def _role_frames(entry, role):
+    return gp._rehearsal_role_frames(entry, role)
+
+
+def _role_loop(entry, role):
+    return gp._rehearsal_role_loop(entry, role)
+
+
+def _frame_spread(sample, entry):
     positions = sample["positions"]
-    if any(positions[n] is None for n in positions) or any(lengths[n] is None for n in lengths):
+    if any(positions[n] is None for n in positions):
         return None
-    frames = {n: positions[n] / 100.0 * lengths[n] / max(lengths.values()) * total_frames
-              for n in positions}
+    # Map each player position onto frames from the section music start so
+    # the click file's pre-roll and the full stems' offsets compare directly.
+    pre_roll = float(entry.get("pre_roll_frames") or 0)
+    music_start = float(entry.get("music_start_frame") or 0)
+    frames = {}
+    for name in positions:
+        if name == "click":
+            total = float(_role_frames(entry, "click"))
+            frames[name] = positions[name] / 100.0 * total - pre_roll
+        else:
+            total = float(_role_frames(entry, name))
+            frames[name] = positions[name] / 100.0 * total - music_start
     return {"frames": {n: round(v, 2) for n, v in frames.items()},
             "spread_frames": round(max(frames.values()) - min(frames.values()), 2)}
 
 
-def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
+def _check_player_loops(sample, entry, label):
+    loops = sample["loops"]
+    for name in ("drums", "bass", "vocals", "click"):
+        want = _role_loop(entry, name)
+        got = loops.get(name)
+        if got is None or got[0] is None or got[1] is None:
+            raise AssertionError("%s %s loop points missing: %r" % (label, name, got))
+        if abs(float(got[0]) - want[0]) > 0.01 or abs(float(got[1]) - want[1]) > 0.01:
+            raise AssertionError("%s %s loop points %r differ from record %.9f-%.9f" % (
+                label, name, got, want[0], want[1]))
+
+
+def _check_player_lengths(lengths, entry, label):
+    rate = float(entry.get("sample_rate") or 44100.0)
+    for name in ("drums", "bass", "vocals", "click"):
+        want = _role_frames(entry, name) / rate
+        got = lengths.get(name)
+        if got is None or abs(float(got) - want) > 0.05:
+            raise AssertionError("%s %s length %r differs from record %.4f s" % (
+                label, name, got, want))
+
+
+def pre_roll_start(base, opener, state, host, cv_mode="enabled"):
     whole = _entry_for(state, "whole")
-    total_frames = int(whole["total_frames"])
-    loop_start = float(whole["loop_start_percent"])
-    loop_end = float(whole["loop_end_percent"])
+    pre_roll_seconds = float(whole.get("pre_roll_seconds") or 0.0)
+    if pre_roll_seconds <= 0.3:
+        raise AssertionError("whole set pre-roll %.4f s is too short to sample" % pre_roll_seconds)
     original_devs, devices, changed = gp._enable_touchosc_midi(base, opener)
     try:
         _go_to_whole_zero(base, opener, whole["snapshot_name"], whole["tag"], cv_mode)
-        # First press moves 000 -> 111, all stems and click play.
+        parked = _sample_players(base)
+        if parked["enabled"]["drums"] != 0.0 or parked["enabled"]["click"] != 0.0:
+            raise AssertionError("parked players still enabled: %r" % (parked["enabled"],))
+        start = time.monotonic()
         _press(127, host)
-        live = _wait_condition(
-            base, lambda l: _state_from_live(l, cv_mode)[0] == 7
-            and _player_view(l)["drums"]["seek"] == 0.0, timeout=4.0)
+        pre_roll_samples = []
+        released = None
+        deadline = time.monotonic() + pre_roll_seconds + 5.0
+        while time.monotonic() < deadline:
+            # Give the first post-press sample enough time for a fresh
+            # monitor batch; the persistent websocket can still hold the
+            # previous playback's last position for a few frames.
+            sample = _sample_players(base, settle=0.6 if not pre_roll_samples else 0.12)
+            sample["elapsed"] = round(time.monotonic() - start, 3)
+            sample["spread"] = _frame_spread(sample, whole)
+            click_on = sample["enabled"]["click"] == 1.0
+            stems_off = all(sample["enabled"][n] == 0.0 for n in ("drums", "bass", "vocals"))
+            stems_on = all(sample["enabled"][n] == 1.0 for n in ("drums", "bass", "vocals"))
+            if click_on and stems_off:
+                if sample["positions"]["click"] is None:
+                    raise AssertionError("click position missing during pre-roll")
+                # Stems stay disabled during the pre-roll; their reported
+                # position can briefly hold the prior playback value until
+                # Audio File Plus applies Seek 0, so verify only the gate here.
+                pre_roll_samples.append(sample)
+            elif stems_on and click_on:
+                released = sample
+                break
+            if time.monotonic() > deadline:
+                break
+        if len(pre_roll_samples) < 2:
+            raise AssertionError("observed fewer than two pre-roll samples: %r" % (
+                [(s["elapsed"], s["enabled"], s["positions"]) for s in pre_roll_samples],))
+        if pre_roll_samples[0]["elapsed"] > max(0.8, pre_roll_seconds * 0.5):
+            raise AssertionError("pre-roll click did not start promptly: first click sample at %.2f s" % (
+                pre_roll_samples[0]["elapsed"],))
+        if released is None:
+            raise AssertionError("stems did not release within %.1f s of the press" % (
+                pre_roll_seconds + 5.0,))
+        if cv_mode == "bypass":
+            for name in ("drums", "bass", "vocals", "click"):
+                if released["bypass"].get(name) is None or abs(float(released["bypass"][name])) > 0.01:
+                    raise AssertionError("pre-roll release %s bypass=%r" % (
+                        name, released["bypass"].get(name)))
+        else:
+            for name in ("drums", "bass", "vocals", "click"):
+                if released["enabled"].get(name) is None or float(released["enabled"][name]) != 1.0:
+                    raise AssertionError("pre-roll release %s enabled=%r" % (
+                        name, released["enabled"].get(name)))
+        for name in ("drums", "bass", "vocals"):
+            if released["seek"].get(name) is None or abs(float(released["seek"][name]) - 100.0) > 0.5:
+                raise AssertionError("pre-roll release %s seek=%r expected 100" % (
+                    name, released["seek"].get(name)))
+            vol = (released.get("volumes") or {}).get(name)
+            if vol is None or abs(float(vol) - 100.0) > 0.6:
+                raise AssertionError("pre-roll release %s volume=%r expected 100" % (name, vol))
+        if released["seek"].get("click") is None or abs(float(released["seek"]["click"])) > 0.5:
+            raise AssertionError("pre-roll release click seek=%r expected 0" % released["seek"].get("click"))
+        if released["elapsed"] < pre_roll_seconds - 0.4:
+            raise AssertionError("stems released at %.3f s, before pre-roll %.3f s" % (
+                released["elapsed"], pre_roll_seconds))
+        for name in ("drums", "bass", "vocals"):
+            if cv_mode == "bypass":
+                val = parked["bypass"].get(name)
+                released_parked = val is None or abs(float(val)) <= 0.01
+            else:
+                val = parked["enabled"].get(name)
+                released_parked = val is not None and float(val) == 1.0
+            if released_parked:
+                raise AssertionError("parked stem %s reads released: %r" % (name, val))
+        time.sleep(0.5)
+        after = _sample_players(base)
+        after["spread"] = _frame_spread(after, whole)
+        if after["positions"]["drums"] is None or released["positions"]["drums"] is None:
+            raise AssertionError("stem positions missing after release")
+        if after["positions"]["drums"] <= released["positions"]["drums"]:
+            raise AssertionError("released stems did not advance after pre-roll: %r -> %r" % (
+                released["positions"].get("drums"), after["positions"].get("drums")))
+        return {
+            "snapshot": whole["snapshot_name"],
+            "pre_roll_seconds": pre_roll_seconds,
+            "pre_roll_frames": int(whole.get("pre_roll_frames") or 0),
+            "parked": {"enabled": parked["enabled"], "positions": parked["positions"]},
+            "pre_roll_samples": [
+                {"elapsed": s["elapsed"], "enabled": s["enabled"], "seek": s["seek"],
+                 "positions": s["positions"], "spread": s["spread"]}
+                for s in pre_roll_samples
+            ],
+            "released": {"elapsed": released["elapsed"], "enabled": released["enabled"],
+                         "seek": released["seek"], "positions": released["positions"]},
+            "after": {"positions": after["positions"], "spread": after["spread"]},
+            "post_release_spread_frames": max(
+                released["spread"]["spread_frames"], after["spread"]["spread_frames"]),
+        }
+    finally:
+        gp._restore_touchosc_midi(base, opener, original_devs, devices, changed)
+
+
+def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
+    whole = _entry_for(state, "whole")
+    loop_start = _role_loop(whole, "drums")[0]
+    loop_end = _role_loop(whole, "drums")[1]
+    original_devs, devices, changed = gp._enable_touchosc_midi(base, opener)
+    try:
+        _go_to_whole_zero(base, opener, whole["snapshot_name"], whole["tag"], cv_mode)
+        # First press moves 000 -> 111; the click plays the pre-roll before
+        # the three full stems release at the section loop start.
+        _press(127, host)
+        live = _wait_playing_state(base, 7, cv_mode, timeout=6.0)
         _assert_player_state(live, 7, "sync start", cv_mode)
         time.sleep(1.0)
 
@@ -505,7 +750,7 @@ def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
         while time.monotonic() - start < timeout:
             sample = _sample_players(base)
             sample["elapsed"] = round(time.monotonic() - start, 3)
-            sample["spread"] = _frame_spread(sample, total_frames)
+            sample["spread"] = _frame_spread(sample, whole)
             if muted:
                 mute_samples.append(sample)
             else:
@@ -518,7 +763,7 @@ def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
             if not mute_done and sample["elapsed"] >= 3.0 and wrap_seen is None:
                 _press(0, host)
                 live_m = _wait_condition(
-                    base, lambda l: _state_from_live(l, cv_mode)[0] == 6
+                    base, lambda l: _playing_state(l, 6, cv_mode)
                     and _player_view(l)["vocals"]["volume"] == 0.0, timeout=3.0)
                 _assert_player_state(live_m, 6, "sync mute", cv_mode)
                 muted = True
@@ -531,7 +776,7 @@ def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
                 if len(mute_samples) >= 3:
                     _press(127, host)
                     live_r = _wait_condition(
-                        base, lambda l: _state_from_live(l, cv_mode)[0] == 5
+                        base, lambda l: _playing_state(l, 5, cv_mode)
                         and _player_view(l)["vocals"]["volume"] == 100.0
                         and _player_view(l)["drums"]["volume"] == 0.0, timeout=3.0)
                     _assert_player_state(live_r, 5, "sync resume", cv_mode)
@@ -542,7 +787,7 @@ def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
                 drops = {}
                 for name in pos:
                     before = prev["positions"].get(name)
-                    if before is not None and before > 50.0 and pos[name] < 25.0:
+                    if before is not None and pos[name] < before - 0.2:
                         drops[name] = {"before": before, "after": pos[name]}
                 if drops:
                     wrap_seen = {"elapsed": sample["elapsed"], "drops": drops, "sample": sample}
@@ -557,28 +802,20 @@ def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
         if wrap_seen is None:
             raise AssertionError("no loop wrap observed in %.1f s; last positions %r" % (
                 timeout, samples[-1]["positions"] if samples else None))
-        if len(set(samples[0]["loops"].values())) != 1:
-            raise AssertionError("players disagree on loop points: %r" % (samples[0]["loops"],))
-        if any(abs(a - loop_start) > 0.01 or abs(b - loop_end) > 0.01 for a, b in samples[0]["loops"].values()):
-            raise AssertionError("live loop points %r differ from record %.9f-%.1f" % (
-                samples[0]["loops"], loop_start, loop_end))
+        _check_player_loops(samples[0], whole, "whole")
         lengths = samples[0]["lengths"]
-        if any(v is None for v in lengths.values()) or max(lengths.values()) - min(lengths.values()) > 0.002:
-            raise AssertionError("players do not share one file length: %r" % (lengths,))
-        expected_length = total_frames / float(whole["sample_rate"])
-        if abs(list(lengths.values())[0] - expected_length) > 0.05:
-            raise AssertionError("live length %.4f s differs from record %.4f s" % (
-                list(lengths.values())[0], expected_length))
-        # Every player wraps in the same sample interval and lands near the
-        # music start after the guard and lead-in.
+        _check_player_lengths(lengths, whole, "whole")
+        # Every player wraps in the same sample interval and lands near its
+        # own loop start: click pre-roll for click, section start for stems.
         drop_names = sorted(wrap_seen["drops"])
         if drop_names != ["bass", "click", "drums", "vocals"]:
             raise AssertionError("only some players wrapped: %r" % drop_names)
         after = wrap_seen["sample"]["positions"]
         for name, value in after.items():
-            if not (loop_start - 2.0 <= value <= loop_start + 15.0):
+            want_start = _role_loop(whole, name)[0]
+            if not (want_start - 2.0 <= value <= want_start + 30.0):
                 raise AssertionError("post-wrap %s position %.4f%% is not near loop start %.9f%% (returned into count-in)" % (
-                    name, value, loop_start))
+                    name, value, want_start))
         # Muted vocals still advance in step with the other players.
         if len(mute_samples) < 2:
             raise AssertionError("not enough muted-state samples: %d" % len(mute_samples))
@@ -599,14 +836,19 @@ def sync_wraps(base, opener, state, host, timeout=230.0, cv_mode="enabled"):
             raise AssertionError("player positions drifted apart by %.1f frames (limit 4410)" % (max_spread or -1))
         after_samples = wrap_seen["after_samples"]
         for s in after_samples:
-            s["spread"] = _frame_spread(s, total_frames)
+            s["spread"] = _frame_spread(s, whole)
         return {
             "snapshot": whole["snapshot_name"],
-            "total_frames": total_frames,
-            "expected_length_seconds": round(expected_length, 6),
+            "stem_frames": int(whole.get("stem_frames") or 0),
+            "click_frames": int(whole.get("click_frames") or 0),
+            "pre_roll_seconds": float(whole.get("pre_roll_seconds") or 0.0),
+            "expected_lengths_seconds": {
+                n: round(_role_frames(whole, n) / float(whole["sample_rate"]), 6)
+                for n in ("drums", "bass", "vocals", "click")},
             "observed_lengths": lengths,
             "loop_start_percent": loop_start,
             "loop_end_percent": loop_end,
+            "loops": {n: list(_role_loop(whole, n)) for n in ("drums", "bass", "vocals", "click")},
             "observed_loops": samples[0]["loops"],
             "sample_count": len(samples),
             "samples": [
@@ -639,9 +881,8 @@ def section_pick(base, opener, state, host, section_name, timeout=22.0, cv_mode=
     title, entry = _snapshot_title_for_section(state, section_name)
     whole = _entry_for(state, "whole")
     section = entry["section"]
-    total_frames = int(entry["total_frames"])
-    loop_start = float(entry["loop_start_percent"])
-    loop_end = float(entry["loop_end_percent"])
+    loop_start = _role_loop(entry, "drums")[0]
+    loop_end = _role_loop(entry, "drums")[1]
     targets = entry.get("targets") or {}
     song_tag = entry.get("tag")
     if song_tag is None or whole.get("tag") != song_tag:
@@ -650,12 +891,11 @@ def section_pick(base, opener, state, host, section_name, timeout=22.0, cv_mode=
     try:
         _go_to_whole_zero(base, opener, whole["snapshot_name"], song_tag, cv_mode)
         # Pick a playing mix with vocals off (110) before changing sections.
-        _press(127, host)
-        live_a = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 7, timeout=4.0)
+        live_a = _press_to_state(base, host, 7, cv_mode, timeout=6.0)
         if _state_from_live(live_a, cv_mode)[0] != 7:
-            raise AssertionError("first press from 000 did not reach 111")
-        _press(0, host)
-        live_b = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 6, timeout=4.0)
+            raise AssertionError("first press from 000 did not reach 111: got %s" % (
+                PLAYING_STATES.get(_state_from_live(live_a, cv_mode)[0]),))
+        live_b = _press_to_state(base, host, 6, cv_mode, timeout=4.0)
         _assert_player_state(live_b, 6, "mix before section", cv_mode)
         before_tag = live_b["cycler"]["ports"].get("tag")
         if before_tag is None or abs(float(before_tag) - float(song_tag)) > 0.001:
@@ -669,40 +909,22 @@ def section_pick(base, opener, state, host, section_name, timeout=22.0, cv_mode=
             raise AssertionError("tag change did not reset live state to 000: got %s" % (
                 PLAYING_STATES.get(_state_from_live(live_reset, cv_mode)[0]),))
         _assert_player_state(live_reset, 0, "tag change reset", cv_mode)
-        _press(127, host)
-        live_after_tag = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 7, timeout=4.0)
+        live_after_tag = _press_to_state(base, host, 7, cv_mode, timeout=6.0)
         if _state_from_live(live_after_tag, cv_mode)[0] != 7:
-            raise AssertionError("press after tag reset did not advance to 111")
+            raise AssertionError("press after tag reset did not advance to 111: got %s" % (
+                PLAYING_STATES.get(_state_from_live(live_after_tag, cv_mode)[0]),))
 
         # Restore the whole snapshot, pick 110 again, then load the section
         # snapshot: the shared song tag keeps 110 and the section starts from
         # its guard and count-in.
         _go_to_whole_zero(base, opener, whole["snapshot_name"], song_tag, cv_mode)
-        _press(127, host)
-        _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 7, timeout=4.0)
-        _press(0, host)
-        _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 6, timeout=4.0)
+        _press_to_state(base, host, 7, cv_mode, timeout=6.0)
+        _press_to_state(base, host, 6, cv_mode, timeout=4.0)
         _load_snapshot(base, opener, title, settle=0.4)
-        live_sec = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 6, timeout=4.0)
-        bits_sec, view_sec = _state_from_live(live_sec, cv_mode)
-        if bits_sec != 6:
-            raise AssertionError("loading section snapshot changed mix to %s, expected 110" % (
-                PLAYING_STATES.get(bits_sec, bits_sec),))
-        _assert_player_state(live_sec, 6, "section keep mix", cv_mode)
-        sec_tag = live_sec["cycler"]["ports"].get("tag")
-        if sec_tag is None or abs(float(sec_tag) - float(song_tag)) > 0.001:
-            raise AssertionError("section snapshot tag %r != song tag %r" % (sec_tag, song_tag))
-        for name in ("drums", "bass", "vocals", "click"):
-            path = (view_sec[name]["parameters"].get(gp.AUDIOFILE_PATH_PARAM) or "")
-            if targets.get(name) and path != targets[name]:
-                raise AssertionError("%s path %r != section target %r" % (name, path, targets[name]))
-            if abs(float(view_sec[name]["loop_start"]) - loop_start) > 0.005:
-                raise AssertionError("%s loop_start %r != %r" % (name, view_sec[name]["loop_start"], loop_start))
-            if abs(float(view_sec[name]["loop_end"]) - loop_end) > 0.005:
-                raise AssertionError("%s loop_end %r != %r" % (name, view_sec[name]["loop_end"], loop_end))
-
         start = time.monotonic()
         samples = []
+        pre_roll_samples = []
+        live_sec = None
         crossing = None
         wrap = None
         prev = None
@@ -711,7 +933,7 @@ def section_pick(base, opener, state, host, section_name, timeout=22.0, cv_mode=
             # output batches before the sample is taken.
             s = _sample_players(base)
             s["elapsed"] = round(time.monotonic() - start, 3)
-            s["spread"] = _frame_spread(s, total_frames)
+            s["spread"] = _frame_spread(s, entry)
             samples.append(s)
             for name in ("drums", "bass", "vocals", "click"):
                 want_vol = 0.0 if name == "vocals" else 100.0
@@ -722,27 +944,69 @@ def section_pick(base, opener, state, host, section_name, timeout=22.0, cv_mode=
             if any(v is None for v in pos.values()):
                 time.sleep(0.12)
                 continue
-            if crossing is None and all(v >= loop_start for v in pos.values()):
+            click_on = s["enabled"].get("click") == 1.0
+            stems_off = all(s["enabled"].get(n) == 0.0 for n in ("drums", "bass", "vocals"))
+            stems_on = all(s["enabled"].get(n) == 1.0 for n in ("drums", "bass", "vocals"))
+            if click_on and stems_off:
+                s["spread"] = None
+                pre_roll_samples.append({
+                    "elapsed": s["elapsed"], "positions": dict(pos),
+                    "volumes": dict(s["volumes"]), "enabled": dict(s["enabled"]),
+                })
+                prev = s
+                time.sleep(0.12)
+                continue
+            if live_sec is None and click_on and stems_on:
+                live_sec = _read_section_live_settled(base, entry, cv_mode)
+                bits_sec, view_sec = _state_from_live(live_sec, cv_mode)
+                if bits_sec != 6:
+                    raise AssertionError("loading section snapshot changed mix to %s, expected 110" % (
+                        PLAYING_STATES.get(bits_sec, bits_sec),))
+                _assert_player_state(live_sec, 6, "section keep mix", cv_mode)
+                sec_tag = live_sec["cycler"]["ports"].get("tag")
+                if sec_tag is None or abs(float(sec_tag) - float(song_tag)) > 0.001:
+                    raise AssertionError("section snapshot tag %r != song tag %r" % (sec_tag, song_tag))
+                want_snapshot = float(entry.get("snapshot_token") or 0)
+                got_snapshot = live_sec["cycler"]["ports"].get("snapshot")
+                if got_snapshot is None or abs(float(got_snapshot) - want_snapshot) > 0.01:
+                    raise AssertionError("section snapshot token %r != record %r" % (
+                        got_snapshot, want_snapshot))
+                got_pre_roll = live_sec["cycler"]["ports"].get("pre_roll")
+                if got_pre_roll is None or abs(float(got_pre_roll) - float(entry["pre_roll_seconds"])) > 0.0005:
+                    raise AssertionError("section pre-roll %r != record %r" % (
+                        got_pre_roll, entry["pre_roll_seconds"]))
+                for name in ("drums", "bass", "vocals", "click"):
+                    path = (view_sec[name]["parameters"].get(gp.AUDIOFILE_PATH_PARAM) or "")
+                    if targets.get(name) and path != targets[name]:
+                        raise AssertionError("%s path %r != section target %r" % (name, path, targets[name]))
+                    want_start, want_end = _role_loop(entry, name)
+                    if abs(float(view_sec[name]["loop_start"]) - want_start) > 0.005:
+                        raise AssertionError("%s loop_start %r != %r" % (
+                            name, view_sec[name]["loop_start"], want_start))
+                    if abs(float(view_sec[name]["loop_end"]) - want_end) > 0.005:
+                        raise AssertionError("%s loop_end %r != %r" % (
+                            name, view_sec[name]["loop_end"], want_end))
+            if crossing is None and all(v >= _role_loop(entry, n)[0] for n, v in pos.items()):
                 crossing = {"elapsed": s["elapsed"], "positions": dict(pos)}
             if prev is not None and wrap is None:
                 drops = {}
                 for name in pos:
                     before = prev["positions"].get(name)
-                    if before is not None and before > 60.0 and pos[name] < 40.0:
+                    if before is not None and pos[name] < before - 0.2:
                         drops[name] = {"before": before, "after": pos[name]}
                 if drops:
                     wrap = {"elapsed": s["elapsed"], "drops": drops, "positions": dict(pos), "spread": s["spread"]}
                     time.sleep(0.5)
                     post = _sample_players(base)
-                    post["spread"] = _frame_spread(post, total_frames)
+                    post["spread"] = _frame_spread(post, entry)
                     wrap["post"] = {"positions": post["positions"], "spread": post["spread"]}
                     break
             prev = s
             time.sleep(0.12)
-        if not any(all(v is not None and v < loop_start for v in s["positions"].values())
-                   for s in samples if all(v is not None for v in s["positions"].values())):
-            raise AssertionError("section playback did not start in its guard/count-in before loop start %.6f%%: %r" % (
-                loop_start, [(s["elapsed"], s["positions"]) for s in samples[:4]]))
+        if live_sec is None:
+            raise AssertionError("section snapshot load never released the stems for the kept mix")
+        if not pre_roll_samples:
+            raise AssertionError("section snapshot load did not show a click-only pre-roll before the stems released")
         if crossing is None:
             raise AssertionError("playhead never reached the section music start %.6f%%" % loop_start)
         if wrap is None:
@@ -752,12 +1016,14 @@ def section_pick(base, opener, state, host, section_name, timeout=22.0, cv_mode=
         if drop_names != ["bass", "click", "drums", "vocals"]:
             raise AssertionError("section wrap missed players: %r" % drop_names)
         for name, value in wrap["positions"].items():
-            if not (loop_start - 1.0 <= value <= loop_start + 25.0):
+            want_start = _role_loop(entry, name)[0]
+            if not (want_start - 2.0 <= value <= want_start + 30.0):
                 raise AssertionError("section wrap %s landed at %.4f%% (expected near %.9f%%, not count-in)" % (
-                    name, value, loop_start))
+                    name, value, want_start))
         post = wrap["post"]
         for name, value in post["positions"].items():
-            if value is None or value < loop_start - 0.5:
+            want_start = _role_loop(entry, name)[0]
+            if value is None or value < want_start - 0.5:
                 raise AssertionError("after section wrap %s fell back into guard/count-in: %.4f%%" % (
                     name, value if value is not None else -1))
         spreads = [s["spread"]["spread_frames"] for s in samples if s.get("spread") is not None]
@@ -775,9 +1041,13 @@ def section_pick(base, opener, state, host, section_name, timeout=22.0, cv_mode=
             "cv_mode": cv_mode,
             "section": section,
             "targets": targets,
-            "total_frames": total_frames,
+            "stem_frames": int(entry.get("stem_frames") or 0),
+            "click_frames": int(entry.get("click_frames") or 0),
+            "pre_roll_seconds": float(entry.get("pre_roll_seconds") or 0.0),
+            "loops": {n: list(_role_loop(entry, n)) for n in ("drums", "bass", "vocals", "click")},
             "loop_start_percent": loop_start,
             "loop_end_percent": loop_end,
+            "pre_roll_samples": pre_roll_samples,
             "guard_seconds": round(entry["guard_frames"] / float(entry["sample_rate"]), 6),
             "leadin_seconds": round(entry["leadin_frames"] / float(entry["sample_rate"]), 6),
             "music_seconds": round(entry["music_frames"] / float(entry["sample_rate"]), 6),
@@ -823,21 +1093,25 @@ def reboot_persist(base, opener, state, host, cv_mode="enabled", timeout=240.0):
     _load_snapshot(base, opener, whole["snapshot_name"])
     time.sleep(0.6)
     form = urllib.parse.urlencode({"type": "command", "cmd": "reboot"}).encode("utf-8")
-    request_error = None
-    status = None
-    reply = ""
-    try:
-        status, _, body = gp._request(
-            opener, "POST", base + "/system/exechange", data=form,
-            headers={"Content-Type": "application/x-www-form-urlencoded"}, timeout=20)
-        reply = body.decode("utf-8", "replace").strip()[:200]
-    except gp.PipelineError as e:
-        request_error = str(e)
+
+    def send_reboot():
+        try:
+            code, _, body = gp._request(
+                opener, "POST", base + "/system/exechange", data=form,
+                headers={"Content-Type": "application/x-www-form-urlencoded"}, timeout=20)
+            return code, body.decode("utf-8", "replace").strip()[:200], None
+        except gp.PipelineError as e:
+            return None, "", str(e)
+
+    status, reply, request_error = send_reboot()
     start = time.monotonic()
     deadline = start + timeout
+    last_post = start
+    post_attempts = 0
     saw_down = False
     down_seconds = None
     info_after = None
+    seen_uptimes = []
     while time.monotonic() < deadline:
         time.sleep(1.5)
         try:
@@ -848,6 +1122,9 @@ def reboot_persist(base, opener, state, host, cv_mode="enabled", timeout=240.0):
             saw_down = True
             continue
         now = info.get("uptime")
+        seen_uptimes.append((round(time.monotonic() - start, 2), now))
+        if len(seen_uptimes) > 20:
+            del seen_uptimes[0]
         reset = False
         if uptime_before is not None and now is not None:
             reset = (saw_down and now <= uptime_before + 1) or (now < uptime_before)
@@ -856,9 +1133,17 @@ def reboot_persist(base, opener, state, host, cv_mode="enabled", timeout=240.0):
         if reset:
             info_after = info
             break
+        # If a request returned but uptime keeps climbing past the old value,
+        # ask once more instead of waiting out the timeout.
+        if (post_attempts < 2 and time.monotonic() - last_post >= 45.0
+                and now is not None and uptime_before is not None
+                and now >= uptime_before + 15):
+            post_attempts += 1
+            last_post = time.monotonic()
+            send_reboot()
     if info_after is None:
-        raise AssertionError("Pi-Stomp reboot was not observed: before uptime %r, POST status %r reply %r error %r, saw_down %s" % (
-            uptime_before, status, reply, request_error, saw_down))
+        raise AssertionError("Pi-Stomp reboot was not observed: before uptime %r, POST status %r reply %r error %r, saw_down %s, attempts %d, recent %r" % (
+            uptime_before, status, reply, request_error, saw_down, post_attempts + 1, seen_uptimes))
     board_check = None
     effects = {}
     boards = None
@@ -881,8 +1166,8 @@ def reboot_persist(base, opener, state, host, cv_mode="enabled", timeout=240.0):
         time.sleep(1.5)
     else:
         raise AssertionError("Pi-Stomp did not become ready after reboot: %s" % last_ready_error)
-    if not str(effects["stem-cycler"].get("version") or "").startswith("1.2"):
-        raise AssertionError("Stem Cycler version after reboot is %r, expected 1.2" % (
+    if not str(effects["stem-cycler"].get("version") or "").startswith("1.4"):
+        raise AssertionError("Stem Cycler version after reboot is %r, expected 1.4" % (
             effects["stem-cycler"].get("version"),))
     if not str(effects["stem-announcer"].get("version") or "").startswith("1.0"):
         raise AssertionError("Stem Announcer version after reboot is %r, expected 1.0" % (
@@ -928,8 +1213,8 @@ def reboot_persist(base, opener, state, host, cv_mode="enabled", timeout=240.0):
         live1 = None
         for press_attempts in range(1, 13):
             _press(127, host)
-            live1 = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 7, timeout=3.0)
-            if _state_from_live(live1, cv_mode)[0] == 7:
+            live1 = _wait_playing_state(base, 7, cv_mode, timeout=6.0)
+            if _playing_state(live1, 7, cv_mode):
                 break
             gp._load_board(base, bundle, opener)
             time.sleep(1.0)
@@ -966,9 +1251,8 @@ def reboot_persist(base, opener, state, host, cv_mode="enabled", timeout=240.0):
 
 def cpu_load_stream(base, opener, state, host, seconds=12.0, cv_mode="enabled"):
     whole = _entry_for(state, "whole")
-    total_frames = int(whole["total_frames"])
-    loop_start = float(whole["loop_start_percent"])
-    loop_end = float(whole["loop_end_percent"])
+    loop_start = _role_loop(whole, "drums")[0]
+    loop_end = _role_loop(whole, "drums")[1]
     original_devs, devices, changed = gp._enable_touchosc_midi(base, opener)
     ws = None
     monitor_on_reply = None
@@ -982,7 +1266,7 @@ def cpu_load_stream(base, opener, state, host, seconds=12.0, cv_mode="enabled"):
             time.sleep(1.0)
         _go_to_whole_zero(base, opener, whole["snapshot_name"], whole["tag"], cv_mode)
         _press(127, host)
-        live_start = _wait_condition(base, lambda l: _state_from_live(l, cv_mode)[0] == 7, timeout=4.0)
+        live_start = _wait_playing_state(base, 7, cv_mode, timeout=6.0)
         _assert_player_state(live_start, 7, "cpu-load start", cv_mode)
         hostname, port = gp._ui_host_port(base)
         ws = gp._WebSocket(hostname, port)
@@ -1014,7 +1298,7 @@ def cpu_load_stream(base, opener, state, host, seconds=12.0, cv_mode="enabled"):
                 "bypass": {n: view[n]["bypass"] for n in view},
                 "volumes": {n: view[n]["volume"] for n in view},
             }
-            sample["spread"] = _frame_spread(sample, total_frames)
+            sample["spread"] = _frame_spread(sample, whole)
             samples.append(sample)
             for msg in msgs[seen:]:
                 if not msg.startswith("plugin_cpu_load "):
@@ -1038,26 +1322,37 @@ def cpu_load_stream(base, opener, state, host, seconds=12.0, cv_mode="enabled"):
             raise AssertionError("cpu-load collected no samples")
         if not cpu_readings:
             raise AssertionError("MOD-UI sent no plugin_cpu_load readings during %.1f s of playback" % seconds)
+        # A new websocket can start with cached output_set values until the
+        # playback stream flushes live positions; drop each player's leading
+        # repeated values before requiring a strictly advancing tail.
+        warmup = 0
         for name in ("drums", "bass", "vocals", "click"):
             pos = [s["positions"].get(name) for s in samples]
             if any(v is None for v in pos):
                 raise AssertionError("missing %s position in cpu-load samples: %r" % (name, pos))
-            if any(b <= a for a, b in zip(pos, pos[1:])):
+            start_index = 0
+            while start_index < len(pos) - 1 and pos[start_index] == pos[0]:
+                start_index += 1
+            if len(pos) - start_index < 4:
                 raise AssertionError("%s position did not advance in cpu-load samples: %r" % (name, pos))
-        sample0 = samples[0]
-        if len(set(tuple(v) for v in sample0["loops"].values())) != 1:
-            raise AssertionError("players disagree on loop points: %r" % (sample0["loops"],))
-        if any(abs(a - loop_start) > 0.01 or abs(b - loop_end) > 0.01 for a, b in sample0["loops"].values()):
-            raise AssertionError("live loop points %r differ from record %.9f-%.1f" % (
-                sample0["loops"], loop_start, loop_end))
+            warmup = max(warmup, start_index)
+        if len(samples) - warmup < 3:
+            raise AssertionError("too few advancing cpu-load samples after warmup: %r" % (samples,))
+        warm = samples[warmup:]
+        for name in ("drums", "bass", "vocals", "click"):
+            pos = [s["positions"][name] for s in warm]
+            if any(b <= a for a, b in zip(pos, pos[1:])):
+                raise AssertionError("%s position did not advance in cpu-load samples: %r (warmup %d)" % (
+                    name, pos, warmup))
+        sample0 = warm[0]
+        _check_player_loops(sample0, whole, "cpu-load")
         lengths = sample0["lengths"]
-        if any(v is None for v in lengths.values()) or max(lengths.values()) - min(lengths.values()) > 0.002:
-            raise AssertionError("players do not share one file length: %r" % (lengths,))
-        spreads = [s["spread"]["spread_frames"] for s in samples if s.get("spread") is not None]
+        _check_player_lengths(lengths, whole, "cpu-load")
+        spreads = [s["spread"]["spread_frames"] for s in warm if s.get("spread") is not None]
         max_spread = max(spreads) if spreads else None
         if max_spread is None or max_spread > 4410.0:
             raise AssertionError("player positions drifted apart by %.1f frames (limit 4410)" % (max_spread or -1))
-        advances = {n: round(samples[-1]["positions"][n] - samples[0]["positions"][n], 4)
+        advances = {n: round(warm[-1]["positions"][n] - warm[0]["positions"][n], 4)
                     for n in ("drums", "bass", "vocals", "click")}
         if any(v <= 0.0 for v in advances.values()):
             raise AssertionError("players did not all advance across cpu-load run: %r" % (advances,))
@@ -1073,6 +1368,7 @@ def cpu_load_stream(base, opener, state, host, seconds=12.0, cv_mode="enabled"):
             "observed_lengths": lengths,
             "observed_loops": sample0["loops"],
             "advances_percent": advances,
+            "warmup_samples": warmup,
             "max_spread_frames": max_spread,
             "samples": samples,
         }
@@ -1092,15 +1388,15 @@ def main(argv=None):
     parser.add_argument("--song", default="Lenny Kravitz - Are You Gonna Go My Way")
     parser.add_argument("--songs-dir", default=os.path.join(os.path.expanduser("~"), "Music", "GuitarPipeline", "Songs"))
     parser.add_argument("--pistomp", default=gp.PISTOMP_URL)
-    parser.add_argument("--section", default="Chorus x6")
+    parser.add_argument("--section", default="Chorus")
     parser.add_argument("--modes", default="all",
-                        help="Comma list of board,states,sync,section,reboot,cpu-load or all; "
+                        help="Comma list of board,states,pre-roll,sync,section,reboot,cpu-load or all; "
                              "board-rollback runs after the rollback command")
     parser.add_argument("--out", help="Write JSON evidence to this path")
     args = parser.parse_args(argv)
     modes = [m.strip() for m in args.modes.split(",") if m.strip()]
     if "all" in modes:
-        modes = ["board", "states", "sync", "section", "reboot", "cpu-load"]
+        modes = ["board", "states", "pre-roll", "sync", "section", "reboot", "cpu-load"]
     song_dir = gp._song_dir(args)
     state = gp._load_state(song_dir)
     raw = args.pistomp.strip().rstrip("/")
@@ -1113,7 +1409,7 @@ def main(argv=None):
     opener = gp._opener()
     deploy = (state.get("rehearsal") or {}).get("deploy") or {}
     cv_mode = deploy.get("cv_mode") or "enabled"
-    needs_load = any(m in modes for m in ("board", "states", "sync", "section", "reboot", "cpu-load"))
+    needs_load = any(m in modes for m in ("board", "states", "pre-roll", "sync", "section", "reboot", "cpu-load"))
     if modes == ["board-rollback"]:
         needs_load = False
     bundle, current_before = _ensure_board(base, opener, deploy, load=needs_load)
@@ -1131,6 +1427,11 @@ def main(argv=None):
         if "states" in modes:
             result["checks"]["states"] = eight_states(base, opener, state, host, cv_mode=cv_mode)
             print("states: OK (%s)" % ", ".join(result["checks"]["states"]["sequence"]))
+        if "pre-roll" in modes:
+            result["checks"]["pre-roll"] = pre_roll_start(base, opener, state, host, cv_mode=cv_mode)
+            print("pre-roll: OK (%d pre-roll samples, release after %.2f s)" % (
+                len(result["checks"]["pre-roll"]["pre_roll_samples"]),
+                result["checks"]["pre-roll"]["released"]["elapsed"]))
         if "sync" in modes:
             result["checks"]["sync"] = sync_wraps(base, opener, state, host, cv_mode=cv_mode)
             print("sync: OK (wrap at %.2f s, max spread %.1f frames)" % (

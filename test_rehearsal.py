@@ -164,18 +164,27 @@ class GridCountInTests(unittest.TestCase):
         self.assertEqual(plan["music_start_frame"], int(round(REAL_BEATS[21] * SAMPLE_RATE)))
         self.assertEqual(plan["music_end_frame"], int(round(REAL_BEATS[27] * SAMPLE_RATE)))
 
-    def test_section_frames_and_shared_loop_percentage(self):
+    def test_section_frames_and_separate_click_and_stem_loop_percentages(self):
         start = REAL_BEATS[21]
         end = REAL_BEATS[27]
         section = {"name": "Bridge", "start": start, "end": end}
         plan = gp._plan_rehearsal_set(SONG_TITLE, self.grid, SAMPLE_RATE, CHANNELS, 1000000, section)
         guard = int(round(0.25 * SAMPLE_RATE))
         leadin = int(round((REAL_BEATS[24] - REAL_BEATS[21]) * SAMPLE_RATE))
-        music = int(round(end * SAMPLE_RATE)) - int(round(start * SAMPLE_RATE))
-        total = guard + leadin + music
-        self.assertEqual(plan["total_frames"], total)
-        self.assertAlmostEqual(plan["loop_start_percent"], round(100.0 * (guard + leadin) / total, 9), places=9)
-        self.assertEqual(plan["loop_end_percent"], 100.0)
+        start_frame = int(round(start * SAMPLE_RATE))
+        end_frame = int(round(end * SAMPLE_RATE))
+        music = end_frame - start_frame
+        pre_roll = guard + leadin
+        click_total = pre_roll + music
+        self.assertEqual(plan["pre_roll_frames"], pre_roll)
+        self.assertAlmostEqual(plan["pre_roll_seconds"], pre_roll / float(SAMPLE_RATE), places=9)
+        self.assertEqual(plan["click_frames"], click_total)
+        self.assertEqual(plan["stem_frames"], 1000000)
+        self.assertEqual(plan["music_frames"], music)
+        self.assertEqual(plan["click_loop_start_percent"], round(100.0 * pre_roll / click_total, 9))
+        self.assertEqual(plan["click_loop_end_percent"], 100.0)
+        self.assertEqual(plan["stem_loop_start_percent"], round(100.0 * start_frame / 1000000, 9))
+        self.assertEqual(plan["stem_loop_end_percent"], round(100.0 * end_frame / 1000000, 9))
 
 
 class ExportGuardTests(unittest.TestCase):
@@ -285,30 +294,40 @@ class AssemblyTests(unittest.TestCase):
             ffmpeg=_ffmpeg(), ffprobe=_ffprobe())
         guard = int(round(0.25 * SAMPLE_RATE))
         leadin = int(round((REAL_BEATS[9] - REAL_BEATS[5]) * SAMPLE_RATE))
-        total = guard + leadin + FRAMES
-        expected_loop = round(100.0 * (guard + leadin) / total, 9)
+        pre_roll = guard + leadin
+        click_total = pre_roll + FRAMES
+        expected_click_loop = round(100.0 * pre_roll / click_total, 9)
         self.assertEqual(entry["snapshot_name"], "Whole - Rehearsal - " + SONG_LABEL)
-        self.assertEqual(entry["total_frames"], total)
-        self.assertEqual(entry["loop_start_percent"], expected_loop)
-        self.assertEqual(entry["loop_end_percent"], 100.0)
+        self.assertEqual(entry["pre_roll_frames"], pre_roll)
+        self.assertAlmostEqual(entry["pre_roll_seconds"], pre_roll / float(SAMPLE_RATE), places=9)
+        self.assertEqual(entry["music_frames"], FRAMES)
+        self.assertEqual(entry["stem_frames"], FRAMES)
+        self.assertEqual(entry["click_frames"], click_total)
+        self.assertEqual(entry["click_loop_start_percent"], expected_click_loop)
+        self.assertEqual(entry["click_loop_end_percent"], 100.0)
+        self.assertEqual(entry["stem_loop_start_percent"], 0.0)
+        self.assertEqual(entry["stem_loop_end_percent"], 100.0)
         self.assertEqual(set(entry["files"]), {"drums", "bass", "vocals", "click"})
         for role, meta in entry["files"].items():
             path = os.path.join(self.song_dir, meta["path"])
             self.assertTrue(os.path.isfile(path), path)
             info = gp._probe_flac(path, _ffprobe(), label=role)
-            self.assertEqual(info["frames"], total)
+            want_frames = click_total if role == "click" else FRAMES
+            self.assertEqual(info["frames"], want_frames)
             self.assertEqual(info["sample_rate"], SAMPLE_RATE)
             self.assertEqual(info["channels"], CHANNELS)
-            self.assertEqual(meta["frames"], total)
+            self.assertEqual(meta["frames"], want_frames)
             self.assertEqual(meta["sha256"], gp._sha256_file(path))
-        # Drums are silent through the guard and lead-in and start with the
-        # decoded stem at frame zero.
-        drums_pcm = _decode_raw(os.path.join(self.song_dir, entry["files"]["drums"]["path"]))
-        source_pcm = _decode_raw(self.probes["drums"]["path"])
-        frame_bytes = CHANNELS * 4
-        self.assertEqual(drums_pcm[:(guard + leadin) * frame_bytes], b"\x00" * ((guard + leadin) * frame_bytes))
-        self.assertEqual(drums_pcm[(guard + leadin) * frame_bytes:(guard + leadin + 2000) * frame_bytes],
-                         source_pcm[:2000 * frame_bytes])
+        # The shared stems are the exported full-length files byte for byte;
+        # no sliced stem copies are written under the set directory.
+        for role in ("drums", "bass", "vocals"):
+            self.assertEqual(entry["files"][role]["sha256"], self.probes[role]["sha256"])
+            self.assertEqual(entry["files"][role]["file"],
+                             gp.clean_name(SONG_TITLE) + " - rehearsal - " + role + ".flac")
+            self.assertFalse(os.path.commonpath([
+                os.path.abspath(os.path.join(self.song_dir, entry["files"][role]["path"])),
+                os.path.abspath(os.path.join(self.song_dir, "rehearsal", "whole")),
+            ]) == os.path.abspath(os.path.join(self.song_dir, "rehearsal", "whole")))
         # Click is silent in the guard and music, and sounds in the lead-in
         # with an accented downbeat.
         click_pcm = _decode_raw(os.path.join(self.song_dir, entry["files"]["click"]["path"]),
@@ -319,23 +338,26 @@ class AssemblyTests(unittest.TestCase):
         self.assertEqual(max(abs(v) for v in channel_samples[:guard]), 0)
         lead = channel_samples[guard:guard + leadin]
         self.assertGreater(max(abs(v) for v in lead), 1000)
-        music_start = guard + leadin
-        self.assertEqual(max(abs(v) for v in channel_samples[music_start:]), 0)
+        self.assertEqual(max(abs(v) for v in channel_samples[pre_roll:]), 0)
         offsets = [int(round((REAL_BEATS[5 + i] - REAL_BEATS[5]) * SAMPLE_RATE)) for i in range(4)]
         window = 1500
         beat_peaks = [max(abs(v) for v in lead[offset:offset + window]) for offset in offsets]
         self.assertGreater(beat_peaks[0], beat_peaks[1], "downbeat should be accented")
         self.assertGreater(beat_peaks[1], 500)
         saved = state["rehearsal"]["sets"]["whole"]
-        self.assertEqual(saved["files"]["drums"]["frames"], total)
-        self.assertEqual(saved["loop_start_percent"], expected_loop)
+        self.assertEqual(saved["files"]["drums"]["frames"], FRAMES)
+        self.assertEqual(saved["files"]["click"]["frames"], click_total)
+        self.assertEqual(saved["pre_roll_frames"], pre_roll)
+        self.assertEqual(saved["click_loop_start_percent"], expected_click_loop)
+        self.assertEqual(saved["stem_loop_start_percent"], 0.0)
+        self.assertEqual(saved["stem_loop_end_percent"], 100.0)
         self.assertEqual(saved["guard_frames"], guard)
         self.assertEqual(saved["leadin_frames"], leadin)
 
-    def test_section_assembly_uses_section_frames_and_keeps_whole_set(self):
+    def test_section_assembly_shares_full_stems_and_keeps_whole_set(self):
         state = {"rehearsal": {}}
         whole_plan = gp._plan_rehearsal_set(SONG_TITLE, self.grid, SAMPLE_RATE, CHANNELS, FRAMES)
-        gp._assemble_rehearsal_set(
+        whole_entry = gp._assemble_rehearsal_set(
             self.song_dir, SONG_TITLE, state, "job-test", self.stem_info, whole_plan,
             ffmpeg=_ffmpeg(), ffprobe=_ffprobe())
         section = {"name": "Bridge", "start": REAL_BEATS[21], "end": REAL_BEATS[27]}
@@ -348,21 +370,33 @@ class AssemblyTests(unittest.TestCase):
         start_frame = int(round(REAL_BEATS[21] * SAMPLE_RATE))
         end_frame = int(round(REAL_BEATS[27] * SAMPLE_RATE))
         music = end_frame - start_frame
-        total = guard + leadin + music
+        pre_roll = guard + leadin
+        click_total = pre_roll + music
         self.assertEqual(entry["snapshot_name"], "Bridge - Rehearsal - " + SONG_LABEL)
-        self.assertEqual(entry["total_frames"], total)
+        self.assertEqual(entry["pre_roll_frames"], pre_roll)
         self.assertEqual(entry["music_frames"], music)
-        self.assertEqual(entry["loop_start_percent"], round(100.0 * (guard + leadin) / total, 9))
-        for role, meta in entry["files"].items():
-            info = gp._probe_flac(os.path.join(self.song_dir, meta["path"]), _ffprobe(), label=role)
-            self.assertEqual(info["frames"], total)
-        # The section music starts at the picked section's first frame.
-        drums_pcm = _decode_raw(os.path.join(self.song_dir, entry["files"]["drums"]["path"]))
-        source_pcm = _decode_raw(self.probes["drums"]["path"])
-        frame_bytes = CHANNELS * 4
-        self.assertEqual(
-            drums_pcm[(guard + leadin) * frame_bytes:(guard + leadin + 1000) * frame_bytes],
-            source_pcm[start_frame * frame_bytes:(start_frame + 1000) * frame_bytes])
+        self.assertEqual(entry["stem_frames"], FRAMES)
+        self.assertEqual(entry["click_frames"], click_total)
+        self.assertEqual(entry["click_loop_start_percent"],
+                         round(100.0 * pre_roll / click_total, 9))
+        self.assertEqual(entry["click_loop_end_percent"], 100.0)
+        self.assertEqual(entry["stem_loop_start_percent"],
+                         round(100.0 * start_frame / FRAMES, 9))
+        self.assertEqual(entry["stem_loop_end_percent"],
+                         round(100.0 * end_frame / FRAMES, 9))
+        click_meta = entry["files"]["click"]
+        click_info = gp._probe_flac(os.path.join(self.song_dir, click_meta["path"]),
+                                    _ffprobe(), label="click")
+        self.assertEqual(click_info["frames"], click_total)
+        # All three stems point at the same shared full-length files as the
+        # whole set rather than sliced section copies.
+        section_dir = os.path.join(self.song_dir, "rehearsal", "section-Bridge")
+        self.assertEqual(os.listdir(section_dir), [click_meta["file"]])
+        for role in ("drums", "bass", "vocals"):
+            self.assertEqual(entry["files"][role]["path"], whole_entry["files"][role]["path"])
+            self.assertEqual(entry["files"][role]["file"], whole_entry["files"][role]["file"])
+            self.assertEqual(entry["files"][role]["sha256"], self.probes[role]["sha256"])
+            self.assertEqual(entry["files"][role]["frames"], FRAMES)
         self.assertIn("whole", state["rehearsal"]["sets"])
         self.assertIn("section:Bridge", state["rehearsal"]["sets"])
 
@@ -658,7 +692,7 @@ class RehearsalLoadWaitTests(unittest.TestCase):
             self.assertIn(("param", gp.STEM_CYCLER_INSTANCE + "/" + flip, 0.5), events)
         tag_events = [event for event in events
                       if event[0] == "param" and event[1] == gp.STEM_CYCLER_INSTANCE + "/tag"]
-        self.assertEqual(tag_events, [("param", gp.STEM_CYCLER_INSTANCE + "/tag", 0.0),
+        self.assertEqual(tag_events, [("param", gp.STEM_CYCLER_INSTANCE + "/tag", 6.0),
                                       ("param", gp.STEM_CYCLER_INSTANCE + "/tag", 5.0)])
         params = [event for event in events if event[0] == "param"]
         next_index = params.index(("param", gp.STEM_CYCLER_INSTANCE + "/next", 0.5))
@@ -703,7 +737,8 @@ class RehearsalLoadWaitTests(unittest.TestCase):
              gp._wait_rehearsal_player_lengths, gp._apply_rehearsal_player_settings,
              gp._settle_rehearsal_player_settings, gp._modui_param_set) = originals
         self.assertIn(("lengths", {"drums": "/other/drums.flac"}), events)
-        self.assertIn(("settle", "Whole - Rehearsal - Other Song", "enabled", 123.4), events)
+        self.assertIn(("settle", "Whole - Rehearsal - Other Song", "enabled",
+                       {"drums": 123.4, "bass": 123.4, "vocals": 123.4, "click": 123.4}), events)
         self.assertIn(("param", gp.STEM_CYCLER_INSTANCE + "/tag", 9.0), events)
 
 
@@ -711,26 +746,36 @@ class SnapshotZeroOwnerTests(unittest.TestCase):
     def test_owner_reads_non_whole_current_song_entry(self):
         entries = [
             {"kind": "whole", "snapshot_name": "Whole - Rehearsal - Current Song",
-             "loop_start_percent": 1.0, "loop_end_percent": 100.0,
-             "total_frames": 1000, "sample_rate": 1000, "tag": 2,
-             "targets": {"drums": "/whole/drums.flac"}},
+             "click_loop_start_percent": 1.0, "click_loop_end_percent": 100.0,
+             "stem_loop_start_percent": 0.0, "stem_loop_end_percent": 100.0,
+             "click_frames": 1100, "stem_frames": 1000, "pre_roll_seconds": 0.1,
+             "sample_rate": 1000, "tag": 2, "targets": {"drums": "/whole/drums.flac"}},
             {"kind": "section", "snapshot_name": "Chorus x6 - Rehearsal - Current Song",
-             "loop_start_percent": 9.0, "loop_end_percent": 100.0,
-             "total_frames": 500, "sample_rate": 1000, "tag": 2,
+             "click_loop_start_percent": 3.0, "click_loop_end_percent": 100.0,
+             "stem_loop_start_percent": 9.0, "stem_loop_end_percent": 50.0,
+             "click_frames": 600, "stem_frames": 1000, "pre_roll_seconds": 0.25,
+             "snapshot_token": 5, "sample_rate": 1000, "tag": 2,
              "targets": {"drums": "/section/drums.flac"}},
         ]
         owner = gp._snapshot_zero_owner(
             "http://test", "/bundle", {0: "Chorus x6 - Rehearsal - Current Song"}, entries, None)
+        self.assertEqual(owner["loops"], {
+            "drums": (9.0, 50.0), "bass": (9.0, 50.0), "vocals": (9.0, 50.0), "click": (3.0, 100.0)})
+        self.assertEqual(owner["frames"], {
+            "drums": 1000, "bass": 1000, "vocals": 1000, "click": 600})
         self.assertEqual(owner["loop_start_percent"], 9.0)
-        self.assertEqual(owner["total_frames"], 500)
+        self.assertEqual(owner["total_frames"], 1000)
+        self.assertEqual(owner["pre_roll_seconds"], 0.25)
+        self.assertEqual(owner["snapshot_token"], 5)
         self.assertEqual(owner["targets"], {"drums": "/section/drums.flac"})
         whole = gp._snapshot_zero_owner(
             "http://test", "/bundle", {0: "Whole - Rehearsal - Current Song"}, entries, None)
-        self.assertEqual(whole["loop_start_percent"], 1.0)
+        self.assertEqual(whole["loop_start_percent"], 0.0)
         self.assertEqual(whole["total_frames"], 1000)
+        self.assertEqual(whole["loops"]["click"], (1.0, 100.0))
 
     def test_owner_reads_other_song_snapshot_zero_from_saved_bundle(self):
-        data = {"cycler": {"ports": {"tag": 9.0, "next": 0.5}}}
+        data = {"cycler": {"ports": {"tag": 9.0, "next": 0.5, "pre_roll": 0.75, "snapshot": 4.0}}}
         targets = {}
         for name in ("drums", "bass", "vocals", "click"):
             path = "/other/%s.flac" % name
@@ -757,9 +802,13 @@ class SnapshotZeroOwnerTests(unittest.TestCase):
         owner = gp._snapshot_zero_owner(
             "http://test", "/bundle", {0: "Whole - Rehearsal - Other Song"}, entries, opener)
         self.assertEqual(owner["snapshot_name"], "Whole - Rehearsal - Other Song")
+        self.assertEqual(owner["loops"], {
+            "drums": (4.5, 100.0), "bass": (4.5, 100.0), "vocals": (4.5, 100.0), "click": (4.5, 100.0)})
         self.assertEqual(owner["loop_start_percent"], 4.5)
         self.assertEqual(owner["loop_end_percent"], 100.0)
         self.assertEqual(owner["tag"], 9)
+        self.assertEqual(owner["pre_roll_seconds"], 0.75)
+        self.assertEqual(owner["snapshot_token"], 4)
         self.assertEqual(owner["total_frames"], 0)
         self.assertEqual(owner["targets"], targets)
 
@@ -901,16 +950,23 @@ class CvFallbackTests(unittest.TestCase):
                 continue
             else:
                 active[target] = payload
-        self.assertEqual(len(active), 15)
-        for inst in ("drums", "bass", "vocals", "click"):
+        self.assertEqual(len(active), 16)
+        for inst, run_uri, seek_uri in (
+                ("click", "/cv/graph/cycler/run", "/cv/graph/cycler/seek"),
+                ("drums", "/cv/graph/cycler/stem_run", "/cv/graph/cycler/stem_seek"),
+                ("bass", "/cv/graph/cycler/stem_run", "/cv/graph/cycler/stem_seek"),
+                ("vocals", "/cv/graph/cycler/stem_run", "/cv/graph/cycler/stem_seek")):
             bypass = active["/graph/%s/:bypass" % inst]
-            self.assertEqual(bypass["uri"], "/cv/graph/cycler/run")
+            self.assertEqual(bypass["uri"], run_uri)
             self.assertEqual((bypass["minimum"], bypass["maximum"]), (0.0, 1.0))
             self.assertEqual(bypass["operationalMode"], "=")
             self.assertNotIn("/graph/%s/enabled" % inst, active)
             seek = active["/graph/%s/seek" % inst]
-            self.assertEqual(seek["uri"], "/cv/graph/cycler/seek")
+            self.assertEqual(seek["uri"], seek_uri)
             self.assertEqual((seek["minimum"], seek["maximum"]), (0.0, 100.0))
+        loop_map = active["/graph/click/loop_start"]
+        self.assertEqual(loop_map["uri"], "/cv/graph/cycler/click_loop")
+        self.assertEqual((loop_map["minimum"], loop_map["maximum"]), (0.0, 100.0))
         for gate, inst in (("gate_bass", "bass"), ("gate_drums", "drums"), ("gate_vocals", "vocals")):
             volume = active["/graph/%s/volume" % inst]
             self.assertEqual(volume["uri"], "/cv/graph/cycler/" + gate)
@@ -928,7 +984,12 @@ class CvFallbackTests(unittest.TestCase):
         maps = gp._rehearsal_cv_maps("enabled")
         self.assertTrue(all(
             port == ("run" if instance == gp.ANNOUNCER_INSTANCE else "enabled")
-            for source, _l, instance, port, *_rest in maps if source == "run"))
+            for source, _l, instance, port, *_rest in maps if source in ("run", "stem_run")))
+        enabled_sources = {instance: source for source, _l, instance, port, *_rest in maps
+                           if port == "enabled"}
+        self.assertEqual(enabled_sources, {
+            "/graph/click": "run", "/graph/drums": "stem_run",
+            "/graph/bass": "stem_run", "/graph/vocals": "stem_run"})
 
 
 def _fallback_bundle_bytes(title="Whole - Rehearsal - Test Song", cv_mode="bypass", bypassed=True, seek=100.0,
@@ -945,12 +1006,16 @@ def _fallback_bundle_bytes(title="Whole - Rehearsal - Test Song", cv_mode="bypas
     data = {"nam": {"parameters": {gp.NAM_MODEL_PARAM: nam_target},
                    "ports": {"input_level": 0.0, "output_level": 0.0}}}
     for name in names:
+        ports = dict(player_ports)
+        if name == "click":
+            ports["loop_start"] = 4.0
         data[name] = {"parameters": {gp.AUDIOFILE_PATH_PARAM: targets[name]},
-                      "ports": dict(player_ports), "bypassed": bypassed}
+                      "ports": ports, "bypassed": bypassed}
     flip_ports = {"flip_bass": 0.5, "flip_drums": 0.5, "flip_vocals": 0.5}
     if flips:
         flip_ports.update(flips)
-    data["cycler"] = {"ports": dict({"tag": 7.0, "next": 0.5}, **flip_ports)}
+    data["cycler"] = {"ports": dict(
+        {"tag": 7.0, "next": 0.5, "pre_roll": 0.25, "snapshot": 1.0, "click_loop": 4.0}, **flip_ports)}
     if include_announcer:
         data["announcer"] = {
             "ports": {"run": 0.0, "gate_bass": 1.0, "gate_drums": 1.0,
@@ -1003,7 +1068,9 @@ def _fallback_bundle_bytes(title="Whole - Rehearsal - Test Song", cv_mode="bypas
             info.size = len(payload)
             tf.addfile(info, io.BytesIO(payload))
     entry = {"snapshot_name": title, "snapshot_index": 0, "targets": targets,
-             "loop_start_percent": 12.5, "loop_end_percent": 100.0, "tag": 7}
+             "click_loop_start_percent": 4.0, "click_loop_end_percent": 100.0,
+             "stem_loop_start_percent": 12.5, "stem_loop_end_percent": 100.0,
+             "pre_roll_seconds": 0.25, "snapshot_token": 1, "tag": 7}
     return out.getvalue(), entry, nam_target, {"input_level": 0.0, "output_level": 0.0}
 
 
@@ -1068,6 +1135,24 @@ class CvFallbackVerifyTests(unittest.TestCase):
                 [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertIn("seek is 0.0, expected 100.0", str(ctx.exception))
 
+    def test_verify_rejects_wrong_pre_roll(self):
+        payload, entry, nam_target, levels = _fallback_bundle_bytes(cv_mode="enabled", bypassed=False)
+        entry["pre_roll_seconds"] = 0.5
+        with self.assertRaises(gp.PipelineError) as ctx:
+            gp._verify_rehearsal_bundle(
+                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
+        self.assertIn("cycler pre_roll is 0.25, expected 0.5", str(ctx.exception))
+
+    def test_verify_rejects_wrong_snapshot_token(self):
+        payload, entry, nam_target, levels = _fallback_bundle_bytes(cv_mode="enabled", bypassed=False)
+        entry["snapshot_token"] = 2
+        with self.assertRaises(gp.PipelineError) as ctx:
+            gp._verify_rehearsal_bundle(
+                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
+        self.assertIn("cycler snapshot is 1.0, expected 2", str(ctx.exception))
+
     def test_verify_rejects_snapshot_flip_left_at_old_default(self):
         payload, entry, nam_target, levels = _fallback_bundle_bytes(
             cv_mode="enabled", bypassed=False, flips={"flip_drums": 0.0})
@@ -1125,8 +1210,55 @@ class LiveHelperStateTests(unittest.TestCase):
             {"drums": 0.0, "bass": 0.0, "vocals": 0.0, "click": 0.0},
             {"drums": 0.0, "bass": 0.0, "vocals": 0.0, "click": 0.0},
             {"drums": 100.0, "bass": 100.0, "vocals": 100.0, "click": 100.0},
-            {"drums": 0.0, "bass": 0.0, "vocals": 0.0, "click": 0.0})
+            {"drums": 100.0, "bass": 100.0, "vocals": 100.0, "click": 0.0})
         live._assert_player_state(playing, 7, "host bypass play", "bypass")
+
+    def test_state_output_wins_during_pre_roll_and_settle(self):
+        import test_rehearsal_live as live
+        sample = self._live(
+            {"drums": 0.0, "bass": 0.0, "vocals": 0.0, "click": 0.0},
+            {"drums": 0.0, "bass": 0.0, "vocals": 0.0, "click": 0.0},
+            {"drums": 100.0, "bass": 100.0, "vocals": 100.0, "click": 100.0},
+            {"drums": 0.0, "bass": 0.0, "vocals": 0.0, "click": 0.0})
+        sample["cycler"]["outputs"] = {"state": 1.0}
+        bits, _view = live._state_from_live(sample, "enabled")
+        self.assertEqual(bits, 7)
+        sample["cycler"]["outputs"] = {"state": 2.0}
+        bits, _view = live._state_from_live(sample, "enabled")
+        self.assertEqual(bits, 6)
+        sample["cycler"]["outputs"] = {"state": 0.0}
+        bits, _view = live._state_from_live(sample, "enabled")
+        self.assertEqual(bits, 0)
+
+    def test_file_manager_listing_parses_and_unescapes_names(self):
+        from unittest import mock
+        body = (
+            b'<a href="/download/file/Audio%20Tracks/.gitkeep">.gitkeep</a>'
+            b'<a href="/download/file/Audio%20Tracks/Song%20-%20rehearsal%20-%20click.flac">Song - rehearsal - click.flac</a>'
+            b'<a href="/download/file/Other/x.flac">Other</a>')
+        with mock.patch.object(gp, "_request", return_value=(200, b"", body)):
+            names = gp._list_user_files("http://pistomp.invalid:8081", "Audio Tracks", object())
+        self.assertEqual(names, [".gitkeep", "Song - rehearsal - click.flac"])
+
+    def test_file_manager_delete_posts_confirmation_url_and_checks_removal(self):
+        from unittest import mock
+        calls = []
+
+        def fake_request(opener, method, url, **kwargs):
+            calls.append((method, url))
+            return 200, b"", b"ok"
+
+        with mock.patch.object(gp, "_request", fake_request),                 mock.patch.object(gp, "_file_manager_head", return_value=(404, None, "url")):
+            gp._delete_user_file(
+                "http://pistomp.invalid:8081", "Audio Tracks", "Song (2).flac", object())
+        self.assertEqual(calls, [(
+            "POST",
+            "http://pistomp.invalid:8081/remove/Audio%20Tracks/Song%20%282%29.flac",
+        )])
+        with mock.patch.object(gp, "_request", fake_request),                 mock.patch.object(gp, "_file_manager_head", return_value=(200, 12, "url")):
+            with self.assertRaises(gp.PipelineError):
+                gp._delete_user_file(
+                    "http://pistomp.invalid:8081", "Audio Tracks", "Song (2).flac", object())
 
     def test_parser_reads_bypass_from_add_message_without_param_set(self):
         import test_rehearsal_live as live
@@ -1139,7 +1271,8 @@ class LiveHelperStateTests(unittest.TestCase):
                 rows.append("param_set /graph/%s enabled 0.0" % inst)
                 rows.append("param_set /graph/%s loop_mode 1.0" % inst)
                 rows.append("param_set /graph/%s host_sync 0.0" % inst)
-                rows.append("param_set /graph/%s seek %.1f" % (inst, seek))
+                inst_seek = seek if inst == "click" else 100.0
+                rows.append("param_set /graph/%s seek %.1f" % (inst, inst_seek))
             return rows
 
         stopped = gp._parse_rehearsal_state(messages(1, 100.0))
@@ -1266,13 +1399,16 @@ class WebSocketEchoTests(unittest.TestCase):
             server.close()
 
 
-def _cycler_info(version="1.0", state=False, flips=False, gui=False):
+def _cycler_info(version="1.0", state=False, flips=False, gui=False, new_ports=False):
     control_in = [{"symbol": "next"}, {"symbol": "tag"}]
     if flips:
         control_in += [{"symbol": "flip_bass"}, {"symbol": "flip_drums"}, {"symbol": "flip_vocals"}]
-    control_out = [{"symbol": "run"}]
-    if state:
-        control_out.append({"symbol": "state"})
+    if new_ports:
+        control_in += [{"symbol": "pre_roll"}, {"symbol": "snapshot"}, {"symbol": "click_loop"}]
+    control_out = [{"symbol": "state"}] if state else []
+    cv_out = [{"symbol": "run"}, {"symbol": "seek"}]
+    if new_ports:
+        cv_out += [{"symbol": "stem_run"}, {"symbol": "stem_seek"}, {"symbol": "click_loop_cv"}]
     gui_info = {
         "resourcesDirectory": "", "iconTemplate": "", "settingsTemplate": "",
         "javascript": "", "stylesheet": "", "monitoredOutputs": [],
@@ -1290,7 +1426,10 @@ def _cycler_info(version="1.0", state=False, flips=False, gui=False):
         "valid": True, "uri": gp.STEM_CYCLER_URI,
         "binary": "/home/pistomp/.lv2/stem-cycler.lv2/stem-cycler.so",
         "version": version, "gui": gui_info,
-        "ports": {"control": {"input": control_in, "output": control_out}},
+        "ports": {
+            "control": {"input": control_in, "output": control_out},
+            "cv": {"input": [], "output": cv_out},
+        },
     }
 
 
@@ -1337,7 +1476,7 @@ class CyclerNeutralTests(unittest.TestCase):
         finally:
             gp._modui_param_set, gp.time.sleep = originals
         self.assertEqual(events, [
-            (gp.STEM_CYCLER_INSTANCE + "/tag", 0.0), ("sleep", 0.15),
+            (gp.STEM_CYCLER_INSTANCE + "/tag", 10.0), ("sleep", 0.15),
             (gp.STEM_CYCLER_INSTANCE + "/tag", 9.0),
             (gp.STEM_CYCLER_INSTANCE + "/tag", 1.0), ("sleep", 0.15),
             (gp.STEM_CYCLER_INSTANCE + "/tag", 0.0),
@@ -1345,16 +1484,22 @@ class CyclerNeutralTests(unittest.TestCase):
 
 
 class StemCyclerInstallTests(unittest.TestCase):
-    def test_missing_predicate_requires_state_flips_version_and_gui(self):
+    def test_missing_predicate_requires_state_flips_new_ports_version_and_gui(self):
         self.assertEqual(gp._stem_cycler_missing(_cycler_info("1.0")),
-                         ["port state", "port flip_bass", "port flip_drums",
-                          "port flip_vocals", "version 1.2.0 (got '1.0')",
+                         ["port state", "port stem_run", "port stem_seek", "port click_loop_cv",
+                          "port flip_bass", "port flip_drums", "port flip_vocals",
+                          "port pre_roll", "port snapshot", "port click_loop",
+                          "version 1.4.0 (got '1.0')",
                           "gui resourcesDirectory", "gui iconTemplate",
                           "gui settingsTemplate", "gui javascript", "gui stylesheet",
                           "gui monitoredOutputs state"])
-        self.assertEqual(gp._stem_cycler_missing(_cycler_info("1.1", True, True, True)),
-                         ["version 1.2.0 (got '1.1')"])
-        self.assertEqual(gp._stem_cycler_missing(_cycler_info("1.2", True, True, True)), [])
+        self.assertEqual(gp._stem_cycler_missing(_cycler_info("1.2", True, True, True)),
+                         ["port stem_run", "port stem_seek", "port click_loop_cv", "port pre_roll",
+                          "port snapshot", "port click_loop", "version 1.4.0 (got '1.2')"])
+        self.assertEqual(gp._stem_cycler_missing(_cycler_info("1.1", True, True, True, True)),
+                         ["version 1.4.0 (got '1.1')"])
+        self.assertEqual(gp._stem_cycler_missing(
+            _cycler_info("1.4", True, True, True, True)), [])
 
     def test_valid_1_1_binary_does_not_skip_install(self):
         with tempfile.NamedTemporaryFile(prefix="stem-cycler-", suffix=".tar.gz", delete=False) as fh:
@@ -1362,13 +1507,13 @@ class StemCyclerInstallTests(unittest.TestCase):
             archive = fh.name
         try:
             opener = _CyclerInstallOpener(_cycler_info("1.1", True, True, True),
-                                          _cycler_info("1.2", True, True, True))
+                                          _cycler_info("1.4", True, True, True, True))
             result = gp._ensure_stem_cycler_installed(
                 "http://pistomp.invalid", opener, HERE, bundle_path=archive)
         finally:
             os.remove(archive)
         self.assertTrue(result["installed"])
-        self.assertEqual(result["version"], "1.2")
+        self.assertEqual(result["version"], "1.4")
         install_calls = [url for method, url, _data in opener.calls
                          if method == "POST" and "/effect/install/" in url]
         self.assertEqual(len(install_calls), 1)
@@ -1376,11 +1521,11 @@ class StemCyclerInstallTests(unittest.TestCase):
 
     def test_current_bundle_skips_install(self):
         opener = _CyclerInstallOpener(
-            _cycler_info("1.2", True, True, True), _cycler_info("1.2", True, True, True))
+            _cycler_info("1.4", True, True, True, True), _cycler_info("1.4", True, True, True, True))
         result = gp._ensure_stem_cycler_installed(
             "http://pistomp.invalid", opener, HERE, bundle_path="not-used")
         self.assertFalse(result["installed"])
-        self.assertEqual(result["version"], "1.2")
+        self.assertEqual(result["version"], "1.4")
         self.assertFalse(any("/effect/install/" in url for _method, url, _data in opener.calls))
 
     def test_missing_archive_builds_with_working_container_engine(self):
@@ -1413,7 +1558,7 @@ class StemCyclerInstallTests(unittest.TestCase):
             raise AssertionError("unexpected command %r" % (cmd,))
 
         opener = _CyclerInstallOpener(_cycler_info("1.1", True, True, True),
-                                      _cycler_info("1.2", True, True, True))
+                                      _cycler_info("1.4", True, True, True, True))
         originals = (gp.shutil.which, gp.subprocess.run)
         gp.shutil.which = lambda name: {"podman": "/usr/bin/podman", "docker": "/usr/bin/docker"}.get(name)
         gp.subprocess.run = fake_run
@@ -1422,7 +1567,7 @@ class StemCyclerInstallTests(unittest.TestCase):
         finally:
             gp.shutil.which, gp.subprocess.run = originals
         self.assertTrue(result["installed"])
-        self.assertEqual(result["version"], "1.2")
+        self.assertEqual(result["version"], "1.4")
         bash_runs = [r for r in runs if r[0] == ["bash", "build-aarch64.sh"]]
         self.assertEqual(len(bash_runs), 1)
         self.assertEqual(bash_runs[0][1], lv2_dir)

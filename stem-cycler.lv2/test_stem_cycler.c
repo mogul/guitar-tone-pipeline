@@ -25,6 +25,9 @@ typedef struct {
     float flip_bass;
     float flip_drums;
     float flip_vocals;
+    float pre_roll;
+    float snapshot;
+    float click_loop;
     float state;
     int reset_triggers;
     float run[BLOCK];
@@ -32,6 +35,9 @@ typedef struct {
     float gate_bass[BLOCK];
     float gate_drums[BLOCK];
     float gate_vocals[BLOCK];
+    float stem_run[BLOCK];
+    float stem_seek[BLOCK];
+    float click_loop_cv[BLOCK];
 } Rig;
 
 static int failures;
@@ -79,6 +85,9 @@ rig_init(Rig *rig, double rate)
     rig->flip_bass = FLIP_NEUTRAL;
     rig->flip_drums = FLIP_NEUTRAL;
     rig->flip_vocals = FLIP_NEUTRAL;
+    rig->pre_roll = 0.0f;
+    rig->snapshot = 0.0f;
+    rig->click_loop = 0.0f;
     rig->reset_triggers = 1;
     rig->desc->connect_port(rig->handle, 0, &rig->next_value);
     rig->desc->connect_port(rig->handle, 1, &rig->tag_value);
@@ -91,6 +100,12 @@ rig_init(Rig *rig, double rate)
     rig->desc->connect_port(rig->handle, 8, &rig->flip_drums);
     rig->desc->connect_port(rig->handle, 9, &rig->flip_vocals);
     rig->desc->connect_port(rig->handle, 10, &rig->state);
+    rig->desc->connect_port(rig->handle, 11, &rig->pre_roll);
+    rig->desc->connect_port(rig->handle, 12, rig->stem_run);
+    rig->desc->connect_port(rig->handle, 13, rig->stem_seek);
+    rig->desc->connect_port(rig->handle, 14, &rig->snapshot);
+    rig->desc->connect_port(rig->handle, 15, &rig->click_loop);
+    rig->desc->connect_port(rig->handle, 16, rig->click_loop_cv);
     rig->desc->activate(rig->handle);
     return 1;
 }
@@ -149,9 +164,21 @@ check_gates(const Rig *rig, uint32_t index, int bits, const char *what)
 }
 
 static void
+check_stems(const Rig *rig, uint32_t index, int bits, const char *what)
+{
+    char message[160];
+
+    snprintf(message, sizeof(message), "%s stem_run", what);
+    check_near(rig->stem_run[index], bits == 0 ? 0.0f : 10.0f, message);
+    snprintf(message, sizeof(message), "%s stem_seek", what);
+    check_near(rig->stem_seek[index], 10.0f, message);
+}
+
+static void
 check_state(const Rig *rig, uint32_t index, int bits, const char *what)
 {
     check_run_seek(rig, index, bits, what);
+    check_stems(rig, index, bits, what);
     check_gates(rig, index, bits, what);
 }
 
@@ -679,6 +706,250 @@ test_cv_levels_and_ramp(void)
     rig_free(&rig_block);
 }
 
+
+static void
+test_pre_roll(void)
+{
+    Rig rig;
+    long offset;
+    long released_at = -1;
+    int b;
+    uint32_t i;
+    int stem_run_zero_to_high_bad = 0;
+    int stem_seek_bad = 0;
+    int click_bad = 0;
+
+    if (!rig_init(&rig, RATE)) {
+        return;
+    }
+
+    printf("pre-roll: click starts at once and stems release after pre_roll seconds\n");
+    rig_run(&rig, BLOCK);
+    check_state(&rig, BLOCK - 1, 0, "pre-roll setup parked");
+    rig.pre_roll = 2.0f;
+    rig.next_value = 1.0f;
+    for (b = 0; b < 96; b++) {
+        rig_run(&rig, BLOCK);
+        if (b == 0) {
+            rig.next_value = 0.5f;
+        }
+        offset = (long)b * BLOCK;
+        for (i = 0; i < BLOCK; i++) {
+            if (rig.run[i] != 10.0f || rig.seek[i] != 0.0f) {
+                click_bad = 1;
+            }
+            if (rig.stem_run[i] != 0.0f) {
+                if (released_at < 0) {
+                    released_at = offset + (long)i;
+                }
+                if (rig.stem_run[i] != 10.0f) {
+                    stem_run_zero_to_high_bad = 1;
+                }
+                if (rig.stem_seek[i] != 10.0f) {
+                    stem_seek_bad = 1;
+                }
+            } else {
+                if (released_at >= 0) {
+                    stem_run_zero_to_high_bad = 1;
+                }
+                if (rig.stem_seek[i] != 0.0f) {
+                    stem_seek_bad = 1;
+                }
+            }
+        }
+    }
+    check_true(!click_bad, "pre-roll click run is 10 V and click seek 0 V from first sample");
+    check_true(released_at == 96000, "pre-roll 2.0 s at 48 kHz releases stems at sample 96000");
+    check_true(!stem_run_zero_to_high_bad, "stem run stays low then rises once and stays high");
+    check_true(!stem_seek_bad, "stem seek stays 0 V until release then 10 V");
+    check_state(&rig, BLOCK - 1, 7, "pre-roll released 111 stays playing");
+    check_state_index(&rig, 1, "pre-roll released state is 111");
+    printf("pre-roll: released at sample %ld\n", released_at);
+
+    printf("pre-roll: a mix change among playing states does not retrigger the lead-in\n");
+    rig.next_value = 1.0f;
+    rig_run(&rig, BLOCK);
+    rig.next_value = 0.5f;
+    check_run_seek(&rig, 0, 6, "mix change 111 to 110 keeps click running at first sample");
+    check_stems(&rig, 0, 6, "mix change 111 to 110 keeps stems running at first sample");
+    rig_run(&rig, BLOCK);
+    check_state(&rig, BLOCK - 1, 6, "mix change 111 to 110 reaches steady gates");
+
+    printf("pre-roll: tag reset cancels a lead-in and the next start runs the full lead-in\n");
+    rig.pre_roll = 1.0f;
+    rig.tag_value = 43.0f;
+    rig_run(&rig, BLOCK);
+    check_state(&rig, 0, 0, "tag reset cancels pre-roll at first sample");
+    check_state(&rig, BLOCK - 1, 0, "tag reset parks");
+    rig.next_value = 1.0f;
+    rig_run(&rig, BLOCK);
+    rig.next_value = 0.5f;
+    check_near(rig.stem_run[0], 0.0f, "new pre-roll starts with stems low");
+    check_near(rig.stem_seek[0], 0.0f, "new pre-roll starts with stem seek 0 V");
+    check_near(rig.stem_run[BLOCK - 1], 0.0f, "new pre-roll still low in first block");
+    rig.tag_value = 44.0f;
+    rig_run(&rig, BLOCK);
+    check_near(rig.stem_run[0], 0.0f, "mid pre-roll tag reset parks stems low");
+    check_near(rig.stem_seek[0], 10.0f, "mid pre-roll tag reset returns stem seek to 10 V");
+
+    printf("pre-roll: a flip from parked starts the lead-in too\n");
+    rig.pre_roll = 0.5f;
+    set_flip(&rig, 0, 1.0f);
+    rig_run(&rig, BLOCK);
+    set_flip(&rig, 0, FLIP_NEUTRAL);
+    check_near(rig.stem_run[0], 0.0f, "flip from parked holds stems low during pre-roll");
+    check_near(rig.stem_seek[0], 0.0f, "flip from parked holds stem seek 0 V during pre-roll");
+    {
+        long release = -1;
+        int bad = 0;
+        for (b = 0; b < 24; b++) {
+            rig_run(&rig, BLOCK);
+            offset = (long)(b + 1) * BLOCK;
+            for (i = 0; i < BLOCK; i++) {
+                if (rig.stem_run[i] == 0.0f) {
+                    if (release >= 0) {
+                        bad = 1;
+                    }
+                } else {
+                    if (release < 0) {
+                        release = offset + (long)i;
+                    }
+                    if (rig.stem_run[i] != 10.0f || rig.stem_seek[i] != 10.0f) {
+                        bad = 1;
+                    }
+                }
+            }
+        }
+        check_true(!bad && release == 24000, "flip pre-roll releases at sample 24000");
+    }
+    rig_free(&rig);
+}
+
+
+static void
+test_snapshot_retrigger(void)
+{
+    Rig rig;
+    int b;
+    uint32_t i;
+    long offset = 0;
+    long click_restart = -1;
+    long stem_release = -1;
+    int hold_ok = 1;
+    int parked_ok = 1;
+
+    if (!rig_init(&rig, RATE)) {
+        return;
+    }
+    printf("snapshot: a snapshot change while playing keeps the mix and pre-rolls the new section\n");
+    rig.pre_roll = 0.5f;
+    rig_run(&rig, BLOCK);
+    rig.next_value = 1.0f;
+    rig_run(&rig, BLOCK);
+    rig.next_value = 0.5f;
+    for (b = 0; b < 30; b++) {
+        rig_run(&rig, BLOCK);
+    }
+    check_state(&rig, BLOCK - 1, 7, "before snapshot change playing 111");
+    rig.snapshot = 7.0f;
+    for (b = 0; b < 60; b++) {
+        rig_run(&rig, BLOCK);
+        for (i = 0; i < BLOCK; i++) {
+            long pos = offset + (long)i;
+            float run = rig.run[i];
+            float seek = rig.seek[i];
+            float stem_run = rig.stem_run[i];
+            float stem_seek = rig.stem_seek[i];
+            if (b == 0) {
+                if (run != 0.0f || seek != 10.0f || stem_run != 0.0f || stem_seek != 0.0f) {
+                    hold_ok = 0;
+                }
+                if (rig.gate_bass[i] != 10.0f || rig.gate_drums[i] != 10.0f ||
+                    rig.gate_vocals[i] != 10.0f) {
+                    hold_ok = 0;
+                }
+            }
+            if (click_restart < 0 && run == 10.0f && seek == 0.0f) {
+                click_restart = pos;
+            }
+            if (click_restart >= 0 && pos < click_restart + 24000) {
+                if (run != 10.0f || seek != 0.0f || stem_run != 0.0f || stem_seek != 0.0f) {
+                    hold_ok = 0;
+                }
+            }
+            if (stem_release < 0 && stem_run == 10.0f && stem_seek == 10.0f) {
+                stem_release = pos;
+                if (pos != click_restart + 24000) {
+                    hold_ok = 0;
+                }
+            }
+        }
+        offset += BLOCK;
+    }
+    check_true(hold_ok, "snapshot settle holds all off, then click restarts and stems release 0.5 s later");
+    check_true(click_restart == 24 * BLOCK, "snapshot settle keeps the whole 0.5 s block then restarts click at block 24");
+    check_true(stem_release == click_restart + 24000, "snapshot pre-roll releases stems 24000 samples after click restart");
+    check_state(&rig, BLOCK - 1, 7, "after snapshot retrigger keeps 111");
+    check_state_index(&rig, 1, "after snapshot retrigger state is 111");
+
+    printf("snapshot: a snapshot change while parked stays parked\n");
+    rig.tag_value = 43.0f;
+    rig_run(&rig, BLOCK);
+    rig.snapshot = 8.0f;
+    rig_run(&rig, BLOCK);
+    for (i = 0; i < BLOCK; i++) {
+        if (rig.run[i] != 0.0f || rig.seek[i] != 10.0f ||
+            rig.stem_run[i] != 0.0f || rig.stem_seek[i] != 10.0f ||
+            rig.gate_bass[i] != 10.0f || rig.gate_drums[i] != 10.0f ||
+            rig.gate_vocals[i] != 10.0f) {
+            parked_ok = 0;
+        }
+    }
+    check_true(parked_ok, "parked snapshot change leaves all four players parked");
+    check_state_index(&rig, 0, "parked snapshot change stays 000");
+    rig_free(&rig);
+}
+
+
+static void
+test_click_loop_cv(void)
+{
+    Rig rig;
+    uint32_t i;
+    int ok = 1;
+
+    printf("click loop: CV holds the snapshot loop percent scaled to 0-10 V\n");
+    if (!rig_init(&rig, RATE)) {
+        return;
+    }
+    rig.click_loop = 15.797130446f;
+    rig_run(&rig, BLOCK);
+    for (i = 0; i < BLOCK; i++) {
+        if (fabsf(rig.click_loop_cv[i] - 1.5797130446f) > TOL) {
+            ok = 0;
+        }
+    }
+    check_true(ok, "click loop CV is loop percent times 0.1 V in state 000");
+    rig.next_value = 1.0f;
+    rig_run(&rig, BLOCK);
+    rig.click_loop = 100.0f;
+    rig_run(&rig, BLOCK);
+    ok = 1;
+    for (i = 0; i < BLOCK; i++) {
+        if (fabsf(rig.click_loop_cv[i] - 10.0f) > TOL) {
+            ok = 0;
+        }
+    }
+    check_true(ok, "click loop CV reaches 10 V at 100 percent while playing");
+    rig.click_loop = -5.0f;
+    rig_run(&rig, BLOCK);
+    check_near(rig.click_loop_cv[BLOCK - 1], 0.0f, "click loop CV clamps negative percent to 0 V");
+    rig.click_loop = 150.0f;
+    rig_run(&rig, BLOCK);
+    check_near(rig.click_loop_cv[0], 10.0f, "click loop CV clamps over-range percent to 10 V");
+    rig_free(&rig);
+}
+
 int
 main(void)
 {
@@ -688,6 +959,9 @@ main(void)
     test_cv_levels_and_ramp();
     test_flip_mixes_and_state();
     test_flip_tag_precedence();
+    test_pre_roll();
+    test_snapshot_retrigger();
+    test_click_loop_cv();
 
     printf("test_stem_cycler: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

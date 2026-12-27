@@ -8,10 +8,10 @@ The full, step-by-step instructions are in [`RUNBOOK.md`](RUNBOOK.md) at the rep
 
 | Path | What it is |
 | --- | --- |
-| `guitar_pipeline.py` | Python 3 standard-library helper (version 0.30.0). Commands: `lookup`, `search`, `add`, `split`, `sections` (local table, shared Google Sheet map, or StemDeck read-back), `backing`, `rehearsal`, `deploy`, `desktop`, `youtube`, `practice`, `section` and `sync`. |
+| `guitar_pipeline.py` | Python 3 standard-library helper (version 0.31.0). Commands: `lookup`, `search`, `add`, `split`, `sections` (local table, shared Google Sheet map, or StemDeck read-back), `backing`, `rehearsal`, `deploy`, `desktop`, `youtube`, `practice`, `section` and `sync`. |
 | `pistomp_backup.py` | Backs up the Pi-Stomp's custom boards, user files and banks over HTTP, with no SSH needed. |
 | `RUNBOOK.md` | The complete runbook: what to install, per-song steps, the one-command YouTube import, Pi-Stomp setup and update, the Rehearsal Backing board, mod-host patching, the MOD Desktop practice stage, backup and restore, and limits. |
-| `stem-cycler.lv2/` | Source for the Stem Cycler LV2 plugin used by the Rehearsal Backing board. |
+| `stem-cycler.lv2/` | Source for the Stem Cycler LV2 plugin (1.4.0, with per-snapshot pre-roll, separate click/stem run and seek outputs and a click loop-point CV output) used by the Rehearsal Backing board. |
 | `stem-announcer.lv2/` | Source, build recipe, host test and eight pre-rendered voice clips for the Stem Announcer LV2 plugin that speaks Rehearsal Backing mix changes. |
 | `mod-host-cv-fix/` | Patches, build scripts and installer for the Pi-Stomp mod-host CPU monitor and CV mapping fixes. |
 | `hmi-longpress-repeat/` | Patch, build script and installer for the Pi-Stomp HMI `footswitch_chords.py` hold-repeat change. |

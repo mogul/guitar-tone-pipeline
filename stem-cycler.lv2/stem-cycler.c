@@ -10,10 +10,17 @@
  * a trigger port to its default after one block, so a pulse of either level
  * toggles once and the reset clears the edge; a host that holds the port
  * toggles on each change instead. The state output reports the current state
- * index 0 to 7. State 0 holds run 0 V, seek 10 V and all three gates 10 V.
- * Playing states hold run 10 V, seek 0 V and set each gate to 10 V when its
- * stem bit is on, 0 V otherwise. Gate changes ramp over about 15 ms; run,
- * seek and the state 0 gate reset change at once.
+ * index 0 to 7. State 0 holds the click run 0 V, click seek 10 V, stem run
+ * 0 V, stem seek 10 V and all three gates 10 V. Playing states hold run 10 V
+ * and seek 0 V for the click player at once and hold the stem run at 0 V for
+ * the per-snapshot pre-roll seconds; after that lead-in the stem run rises to
+ * 10 V and the stem seek rises from 0 V to 10 V together so the full stems
+ * start at their loop point in one sample. Gates set each stem to 10 V when
+ * on and 0 V when off. Gate changes ramp over about 15 ms; run and seek
+ * change at once except for the release of the stems at the end of pre-roll.
+ * Click Loop is the loaded snapshot's click loop start percent; Click Loop CV
+ * outputs that value times 0.1 V in every state so the CV map keeps the click
+ * loop point steady when Audio File Plus reloads its file.
  */
 #include <stdint.h>
 #include <stdlib.h>
@@ -33,13 +40,22 @@ enum {
     PORT_FLIP_BASS = 7,
     PORT_FLIP_DRUMS = 8,
     PORT_FLIP_VOCALS = 9,
-    PORT_STATE = 10
+    PORT_STATE = 10,
+    PORT_PRE_ROLL = 11,
+    PORT_STEM_RUN = 12,
+    PORT_STEM_SEEK = 13,
+    PORT_SNAPSHOT = 14,
+    PORT_CLICK_LOOP = 15,
+    PORT_CLICK_LOOP_CV = 16
 };
 
 #define STATE_COUNT 8
 #define GATE_COUNT 3
 #define CV_HIGH 10.0f
 #define RAMP_SECONDS 0.015
+/* Short hold after a snapshot switch while playing so mod-host's quiet-period
+ * CV reassert finishes before the click restarts at frame zero. */
+#define SETTLE_SECONDS 0.5
 #define FALLBACK_RATE 48000.0
 /* The flips rest at their TTL default 0.5, which classifies as neutral. */
 #define FLIP_NEUTRAL 0.5f
@@ -62,9 +78,19 @@ typedef struct {
     float *gate[GATE_COUNT];
     float *flip[GATE_COUNT];
     float *state_out;
+    float *pre_roll;
+    float *stem_run;
+    float *stem_seek;
+    float *snapshot;
+    float *click_loop;
+    float *click_loop_cv;
     uint32_t ramp_samples;
+    double sample_rate;
+    uint64_t pre_roll_left;
+    uint64_t settle_left;
     int state;
     int last_tag;
+    int last_snapshot;
     int edge;
     int flip_edge[GATE_COUNT];
     float gate_value[GATE_COUNT];
@@ -77,9 +103,12 @@ static void
 set_state(StemCycler *self, int state)
 {
     int i;
+    int was_playing = self->state != 0;
 
     self->state = state;
     if (state == 0) {
+        self->pre_roll_left = 0;
+        self->settle_left = 0;
         for (i = 0; i < GATE_COUNT; i++) {
             self->gate_value[i] = CV_HIGH;
             self->gate_target[i] = CV_HIGH;
@@ -87,6 +116,18 @@ set_state(StemCycler *self, int state)
             self->gate_left[i] = 0;
         }
         return;
+    }
+
+    /* The pre-roll starts only when the state leaves 000; changes among the
+     * playing mixes keep the current lead-in countdown and stem release. */
+    if (!was_playing) {
+        double seconds = self->pre_roll != NULL ? (double)*self->pre_roll : 0.0;
+        self->settle_left = 0;
+        if (!(seconds > 0.0)) {
+            self->pre_roll_left = 0;
+        } else {
+            self->pre_roll_left = (uint64_t)(seconds * self->sample_rate + 0.5);
+        }
     }
 
     for (i = 0; i < GATE_COUNT; i++) {
@@ -154,8 +195,12 @@ instantiate(const LV2_Descriptor *descriptor,
         ramp_samples = 1.0;
     }
     self->ramp_samples = (uint32_t)ramp_samples;
+    self->sample_rate = (sample_rate > 0.0 && sample_rate < 1.0e7) ? sample_rate : FALLBACK_RATE;
+    self->pre_roll_left = 0;
+    self->settle_left = 0;
     self->state = 0;
     self->last_tag = 0;
+    self->last_snapshot = 0;
     self->edge = EDGE_NEUTRAL;
     for (i = 0; i < GATE_COUNT; i++) {
         self->gate_value[i] = CV_HIGH;
@@ -204,6 +249,24 @@ connect_port(LV2_Handle instance, uint32_t port, void *data)
     case PORT_STATE:
         self->state_out = (float *)data;
         break;
+    case PORT_PRE_ROLL:
+        self->pre_roll = (float *)data;
+        break;
+    case PORT_STEM_RUN:
+        self->stem_run = (float *)data;
+        break;
+    case PORT_STEM_SEEK:
+        self->stem_seek = (float *)data;
+        break;
+    case PORT_SNAPSHOT:
+        self->snapshot = (float *)data;
+        break;
+    case PORT_CLICK_LOOP:
+        self->click_loop = (float *)data;
+        break;
+    case PORT_CLICK_LOOP_CV:
+        self->click_loop_cv = (float *)data;
+        break;
     default:
         break;
     }
@@ -223,8 +286,14 @@ run(LV2_Handle instance, uint32_t n_samples)
     float tag_value;
     int tag;
     int tag_changed;
+    float snapshot_value;
+    int snapshot;
+    int snapshot_changed;
+    int was_playing;
+    int settling_block = 0;
     int edge;
     float flip_value;
+    float click_loop_level;
     int flip;
     float run_level;
     float seek_level;
@@ -250,6 +319,7 @@ run(LV2_Handle instance, uint32_t n_samples)
         set_state(self, 0);
     }
 
+    was_playing = self->state != 0;
     edge = classify_edge(next_value);
     if (edge == EDGE_NEUTRAL) {
         self->edge = EDGE_NEUTRAL;
@@ -280,16 +350,106 @@ run(LV2_Handle instance, uint32_t n_samples)
         }
     }
 
+    snapshot_value = self->snapshot != NULL ? *self->snapshot : (float)self->last_snapshot;
+    snapshot = (int)(snapshot_value + 0.5f);
+    if (snapshot < 0) {
+        snapshot = 0;
+    } else if (snapshot > 127) {
+        snapshot = 127;
+    }
+    snapshot_changed = snapshot != self->last_snapshot;
+    if (snapshot_changed) {
+        self->last_snapshot = snapshot;
+        /* A snapshot switch on this song keeps the current mix, but starts
+         * the new section with its pre-roll: hold everything off for a short
+         * settle window so mod-host's pending CV reassert cannot rewind the
+         * click after it starts. A tag reset already parked the state. */
+        if (!tag_changed && was_playing && self->state != 0) {
+            self->settle_left = (uint64_t)(self->sample_rate * SETTLE_SECONDS + 0.5);
+            self->pre_roll_left = 0;
+        }
+    }
+
     if (self->state_out != NULL) {
         *self->state_out = (float)self->state;
+    }
+
+    click_loop_level = 0.0f;
+    if (self->click_loop != NULL) {
+        click_loop_level = *self->click_loop;
+        if (click_loop_level < 0.0f) {
+            click_loop_level = 0.0f;
+        } else if (click_loop_level > 100.0f) {
+            click_loop_level = 100.0f;
+        }
+    }
+    if (self->click_loop_cv != NULL) {
+        float loop_volts = click_loop_level * 0.1f;
+        for (i = 0; i < n_samples; i++) {
+            self->click_loop_cv[i] = loop_volts;
+        }
     }
 
     run_level = self->state == 0 ? 0.0f : CV_HIGH;
     seek_level = self->state == 0 ? CV_HIGH : 0.0f;
 
+    if (self->state != 0 && self->settle_left > 0) {
+        /* Hold the whole block, then hand over to the pre-roll at the next
+         * block boundary so the click starts cleanly after the settle. */
+        if (self->settle_left > n_samples) {
+            self->settle_left -= n_samples;
+        } else {
+            double seconds = self->pre_roll != NULL ? (double)*self->pre_roll : 0.0;
+            self->settle_left = 0;
+            self->pre_roll_left = seconds > 0.0
+                ? (uint64_t)(seconds * self->sample_rate + 0.5) : 0;
+        }
+        settling_block = 1;
+    }
+
     for (i = 0; i < n_samples; i++) {
-        self->run[i] = run_level;
-        self->seek[i] = seek_level;
+        if (self->state == 0) {
+            self->run[i] = 0.0f;
+            self->seek[i] = CV_HIGH;
+            if (self->stem_run != NULL) {
+                self->stem_run[i] = 0.0f;
+            }
+            if (self->stem_seek != NULL) {
+                self->stem_seek[i] = CV_HIGH;
+            }
+        } else if (settling_block) {
+            self->run[i] = 0.0f;
+            self->seek[i] = CV_HIGH;
+            if (self->stem_run != NULL) {
+                self->stem_run[i] = 0.0f;
+            }
+            if (self->stem_seek != NULL) {
+                self->stem_seek[i] = 0.0f;
+            }
+        } else if (self->pre_roll_left > 0) {
+            /* Click starts at once; hold the stems off and at 0% while it
+             * plays the lead-in. */
+            self->run[i] = run_level;
+            self->seek[i] = seek_level;
+            if (self->stem_run != NULL) {
+                self->stem_run[i] = 0.0f;
+            }
+            if (self->stem_seek != NULL) {
+                self->stem_seek[i] = 0.0f;
+            }
+            self->pre_roll_left--;
+        } else {
+            /* Release the stems together: Seek 100% with Loop Mode on wraps to
+             * Loop Start, and Enabled rises in the same sample. */
+            self->run[i] = run_level;
+            self->seek[i] = seek_level;
+            if (self->stem_run != NULL) {
+                self->stem_run[i] = CV_HIGH;
+            }
+            if (self->stem_seek != NULL) {
+                self->stem_seek[i] = CV_HIGH;
+            }
+        }
         for (g = 0; g < GATE_COUNT; g++) {
             if (self->gate_left[g] > 0) {
                 self->gate_value[g] += self->gate_step[g];
