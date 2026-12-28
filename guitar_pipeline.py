@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Look up a song's rig on ToneAdapt, search Tone3000 captures, add a song folder,
-and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.33.0.
+and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.34.0.
 
 Stdlib only so it runs with the Python already on the Windows PC. No account is
 used: ToneAdapt community pages and Tone3000's public capture endpoints answer
@@ -202,6 +202,137 @@ def print_rig(rig):
         print("Knobs:   " + ", ".join("%s %s" % (k, v) for k, v in rig["knobs"].items()))
 
 
+NAM_NEAR_LINEAR_GAIN = 0.2
+NAM_DISTORTED_TONE_WORDS = (
+    "distort", "crunch", "overdrive", "hi gain", "high gain", "high-gain", "metal", "fuzz",
+)
+
+
+def nam_capture_info(path):
+    """Read NAM JSON metadata for drive, loudness, architecture and cabinet.
+
+    NAM records "gain" as a 0..1 heuristic for how much drive or compression a
+    capture adds (near zero means an almost linear model that stays clean) and
+    "loudness" in dB, which tracks output level with a standard input. A
+    capture whose gear_type includes "cab" already has a speaker cabinet; an
+    amp-only capture needs an IR loader after NAM.
+    """
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError) as e:
+        return {"path": path, "available": False, "error": str(e)}
+    if not isinstance(doc, dict) or not doc.get("architecture") or not isinstance(doc.get("config"), dict):
+        return {"path": path, "available": False, "error": "not a NAM model (no architecture/config)"}
+    meta = doc.get("metadata") if isinstance(doc.get("metadata"), dict) else {}
+    if not meta:
+        for sub in (doc.get("config") or {}).get("submodels") or []:
+            candidate = ((sub or {}).get("model") or {}).get("metadata")
+            if isinstance(candidate, dict) and candidate:
+                meta = candidate
+                break
+
+    def number(key):
+        value = meta.get(key)
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    gear_type = str(meta.get("gear_type") or "").strip()
+    t3k_gear = str(meta.get("t3k_gear") or "").strip()
+    gear = gear_type or t3k_gear
+    gain = number("gain")
+    return {
+        "path": path,
+        "available": True,
+        "name": str(meta.get("name") or ""),
+        "modeled_by": str(meta.get("modeled_by") or ""),
+        "architecture": str(doc.get("architecture") or ""),
+        "version": str(doc.get("version") or ""),
+        "sample_rate": doc.get("sample_rate"),
+        "gear_type": gear_type,
+        "t3k_gear": t3k_gear,
+        "gear": gear,
+        "has_cabinet": ("cab" in gear.lower()) if gear else None,
+        "tone_type": str(meta.get("tone_type") or ""),
+        "gain_heuristic": gain,
+        "loudness_db": number("loudness"),
+        "near_linear": gain is not None and gain < NAM_NEAR_LINEAR_GAIN,
+        "t3k_id": meta.get("t3k_id"),
+    }
+
+
+def format_nam_capture(info):
+    if not info.get("available"):
+        return "%s metadata unavailable (%s)" % (
+            os.path.basename(info.get("path") or ""), info.get("error") or "unreadable")
+    parts = [info.get("name") or os.path.basename(info.get("path") or "")]
+    if info.get("architecture"):
+        parts.append("architecture %s" % info["architecture"])
+    if info.get("gear"):
+        if info.get("has_cabinet") is False:
+            parts.append("gear %s (no cabinet; needs an IR after NAM)" % info["gear"])
+        else:
+            parts.append("gear %s (cabinet included, no IR)" % info["gear"])
+    if info.get("tone_type"):
+        parts.append("tone %s" % info["tone_type"])
+    if info.get("gain_heuristic") is not None:
+        drive = "near-linear" if info.get("near_linear") else "compressed"
+        parts.append("gain heuristic %.3f (%s)" % (info["gain_heuristic"], drive))
+    if info.get("loudness_db") is not None:
+        parts.append("loudness %.2f dB" % info["loudness_db"])
+    return "; ".join(parts)
+
+
+def song_toneadapt_tone(song_dir):
+    notes = os.path.join(song_dir, "tone", "tone-notes.md")
+    if not os.path.isfile(notes):
+        return ""
+    try:
+        with open(notes, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return ""
+    match = re.search(r"^- Song: .*\(([^()]+)\)\s*$", text, flags=re.M)
+    return match.group(1).strip() if match else ""
+
+
+def tone_is_distorted(tone):
+    text = (tone or "").lower()
+    # "Clean to Mean" contains "clean"; any Clean tone skips the drive warning.
+    if not text or "clean" in text:
+        return False
+    return any(word in text for word in NAM_DISTORTED_TONE_WORDS)
+
+
+def tone_chain_warnings(info, rig_tone=""):
+    warnings = []
+    if not info.get("available"):
+        return warnings
+    label = info.get("name") or os.path.basename(info.get("path") or "capture")
+    if info.get("near_linear") and tone_is_distorted(rig_tone):
+        warnings.append(
+            "capture %r has NAM gain heuristic %.3f (near-linear) for ToneAdapt's %s tone; "
+            "it stays nearly clean with little sustain, so pick a more driven capture"
+            % (label, info["gain_heuristic"], rig_tone))
+    if info.get("has_cabinet") is False:
+        warnings.append(
+            "capture %r uses gear %s with no speaker cabinet; the chain has no IR loader, "
+            "so add an IR after NAM or pick an amp-cab capture"
+            % (label, info.get("gear") or "amp"))
+    return warnings
+
+
+def check_nam_capture(nam_path, song_dir):
+    info = nam_capture_info(nam_path)
+    warnings = tone_chain_warnings(info, song_toneadapt_tone(song_dir))
+    return info, warnings
+
+
+def print_nam_capture_check(info, warnings):
+    print("NAM capture check: %s" % format_nam_capture(info))
+    for warning in warnings:
+        print("Tone warning: %s" % warning)
+
+
 def model_kind(model_url):
     ext = os.path.splitext(model_url or "")[1].lower()
     return ext.lstrip(".") or "file"
@@ -330,6 +461,7 @@ def add_song(artist_title, toneadapt_url, picks, alts, songs_dir):
         ]
 
     chosen = []
+    chosen_infos = []
     for pick, subdir, role in [(p, tone_dir, "Chosen") for p in picks] + [(a, alt_dir, "Alternate") for a in alts]:
         tone_id, model_id = pick.split(":")
         tone_rows = t3k_query("tones", {"select": "id,title,gear,description", "id": "eq.%s" % tone_id})
@@ -340,6 +472,11 @@ def add_song(artist_title, toneadapt_url, picks, alts, songs_dir):
         filename = clean_name("%s (Tone3000 %s %s)%s" % (artist_title, tone_id, model_id, ext))
         path, model = download_model(tone_id, model_id, subdir, filename)
         arch = model.get("architecture_version")
+        is_nam = model_kind(model.get("model_url") or "") == "nam"
+        capture_info = nam_capture_info(path) if is_nam else None
+        capture_lines = ["- License: TONE3000 personal use; do not share or bundle this file."]
+        if capture_info and capture_info.get("available"):
+            capture_lines.append("- NAM check: %s" % format_nam_capture(capture_info))
         notes += [
             "## %s capture" % role,
             "",
@@ -347,11 +484,16 @@ def add_song(artist_title, toneadapt_url, picks, alts, songs_dir):
             "- Tone3000: tone %s \"%s\", model %s \"%s\", gear %s, architecture A%s" % (
                 tone_id, tone.get("title"), model_id, model.get("name") or "-", tone.get("gear") or "?", arch if arch else "?"),
             "- Page: https://www.tone3000.com/tones/%s" % tone_id,
-            "- License: TONE3000 personal use; do not share or bundle this file.",
-            "",
-        ]
-        if role == "Chosen" and model_kind(model.get("model_url") or "") == "nam":
+        ] + capture_lines + [""]
+        if role == "Chosen" and is_nam:
             chosen.append(os.path.basename(path))
+            chosen_infos.append(capture_info)
+
+    tone_warnings = []
+    for info in chosen_infos:
+        tone_warnings.extend(tone_chain_warnings(info, rig.get("tone", "")))
+    if tone_warnings:
+        notes += ["## Tone check", ""] + ["- Warning: %s" % warning for warning in tone_warnings] + [""]
 
     notes += [
         "## Loading on the Pi-Stomp v3",
@@ -371,6 +513,8 @@ def add_song(artist_title, toneadapt_url, picks, alts, songs_dir):
     print("Song folder ready: %s" % song_dir)
     for c in chosen:
         print("  chosen model: %s" % c)
+    for warning in tone_warnings:
+        print("  Tone warning: %s" % warning)
     print("  alternates:   %s" % alt_dir)
 
 
@@ -5432,6 +5576,9 @@ def cmd_desktop(args):
     nam_ttl = _check_desktop_nam_ttl(mod_desktop_dir)
     paths = _desktop_paths(args)
     nam_path = _resolve_nam(args, song_dir, state)
+    nam_info, tone_warnings = check_nam_capture(nam_path, song_dir)
+    if getattr(args, "show_tone_check", True):
+        print_nam_capture_check(nam_info, tone_warnings)
     backing_path, backing_key = _resolve_backing(args, song_dir, state)
     song_title = args.song
     snapshot_name = song_label(song_title)
@@ -5580,6 +5727,8 @@ def cmd_desktop(args):
             "bundle": bundle_sha,
         },
         "nam_ttl": nam_ttl,
+        "nam_capture": nam_info,
+        "tone_warnings": tone_warnings,
         "verification": verified,
         "live": live,
     }
@@ -5640,6 +5789,7 @@ def _mirror_practice_to_desktop(args, song_dir, song_title, state):
         user_files=getattr(args, "user_files", None),
         pedalboards_dir=getattr(args, "pedalboards_dir", None),
         dry_run=False,
+        show_tone_check=False,
     )
     try:
         cmd_desktop(desk_args)
@@ -5671,7 +5821,7 @@ def _mirror_practice_to_desktop(args, song_dir, song_title, state):
     return record
 
 
-def _mirror_rehearsal_to_desktop(args, song_dir, song_title, state):
+def _mirror_rehearsal_to_desktop(args, song_dir, song_title, state, print_check=False):
     rehearsal = state.setdefault("rehearsal", {})
     entries = _rehearsal_set_entries(rehearsal)
     if not entries:
@@ -5691,6 +5841,9 @@ def _mirror_rehearsal_to_desktop(args, song_dir, song_title, state):
     mod_url = getattr(args, "mod_url", None) or DESKTOP_URL
     try:
         nam_path = _resolve_nam(args, song_dir, state)
+        nam_info, tone_warnings = check_nam_capture(nam_path, song_dir)
+        if print_check:
+            print_nam_capture_check(nam_info, tone_warnings)
         nam_target = os.path.normpath(os.path.join(
             paths["user_files"], NAM_FOLDER, os.path.basename(nam_path)))
         nam_levels = rehearsal.get("nam_levels") or ((rehearsal.get("deploy") or {}).get("nam_levels")) or {}
@@ -5782,6 +5935,8 @@ def _mirror_rehearsal_to_desktop(args, song_dir, song_title, state):
                 },
                 "audio": audio_copies,
             },
+            "nam_capture": nam_info,
+            "tone_warnings": tone_warnings,
             "verification": verified,
             "live": live,
             "updated_utc": _utc_now(),
@@ -5801,7 +5956,7 @@ def _mirror_rehearsal_to_desktop(args, song_dir, song_title, state):
 def cmd_desktop_rehearsal(args):
     song_dir = _song_dir(args)
     state = _load_state(song_dir)
-    record = _mirror_rehearsal_to_desktop(args, song_dir, args.song, state)
+    record = _mirror_rehearsal_to_desktop(args, song_dir, args.song, state, print_check=True)
     if record.get("status") != "mirrored":
         raise PipelineError("MOD Desktop rehearsal mirror %s: %s" % (
             record.get("status"), record.get("reason") or record.get("error")))
@@ -5820,6 +5975,8 @@ def cmd_deploy(args):
         raise PipelineError("Pi-Stomp board %r was not found; build it first" % BOARD_TITLE)
     bundle = board.get("bundle") or BOARD_BUNDLE
     nam_path = _resolve_nam(args, song_dir, state)
+    nam_info, tone_warnings = check_nam_capture(nam_path, song_dir)
+    print_nam_capture_check(nam_info, tone_warnings)
     backing_path, backing_key = _resolve_backing(args, song_dir, state)
     nam_name = os.path.basename(nam_path)
     backing_name = os.path.basename(backing_path)
@@ -5882,6 +6039,8 @@ def cmd_deploy(args):
 
     verified = _verify_bundle(base, bundle, snapshot_name, nam_target, audio_target, opener,
                               base_levels=base_levels, stale_names=stale_snapshot_names)
+    verified["nam_capture"] = nam_info
+    verified["tone_warnings"] = tone_warnings
     if live.get("audio_outputs", {}).get("length", 0) <= 0:
         print("Note: Audio File live length output was not observed; path acceptance came from MOD-UI patch_set feedback.")
     else:
@@ -7625,6 +7784,8 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
         print("Stem Announcer: %s version %s (%s)" % (
             "installed now" if announcer.get("installed") else "already current",
             announcer.get("version"), announcer.get("binary")))
+        nam_info, tone_warnings = check_nam_capture(nam_path, song_dir)
+        print_nam_capture_check(nam_info, tone_warnings)
         nam_target = USER_FILES + "/" + NAM_FOLDER + "/" + os.path.basename(nam_path)
         uploads["nam"] = _upload_user_file(file_base, NAM_FOLDER, nam_path, opener)[0]
         set_targets = []
@@ -7931,6 +8092,8 @@ def _deploy_rehearsal(song_dir, song_title, state, sets, args, nam_path, base, f
             "current_before": current_before,
             "restored_board": restored,
             "nam_levels": base_levels,
+            "nam_capture": nam_info,
+            "tone_warnings": tone_warnings,
             "cv_mode": cv_mode,
             "updated_utc": _utc_now(),
         }
@@ -8032,6 +8195,7 @@ def cmd_rehearsal(args):
     else:
         wanted_sections = list(sections)
     if dry:
+        print_nam_capture_check(*check_nam_capture(nam_path, song_dir))
         print("dry-run: would use StemDeck job %s and NAM %s" % (job_id, nam_path))
         _ensure_export_stems(song_dir, song_title, state, job_id, job, stemdeck, opener,
                              dry=True, ffprobe=getattr(args, "ffprobe", None))
