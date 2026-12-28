@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Look up a song's rig on ToneAdapt, search Tone3000 captures, add a song folder,
-and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.34.0.
+and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.35.0.
 
 Stdlib only so it runs with the Python already on the Windows PC. No account is
 used: ToneAdapt community pages and Tone3000's public capture endpoints answer
@@ -560,6 +560,32 @@ ANNOUNCER_INSTANCE = "/graph/announcer"
 ANNOUNCER_INPUTS = ("run", "gate_bass", "gate_drums", "gate_vocals")
 ANNOUNCER_AUDIO_OUTPUTS = ("out_l", "out_r")
 ANNOUNCER_VOLUME = 100.0
+NOTES_URI = "http://open-music-kontrollers.ch/lv2/notes#notes"
+NOTES_INSTANCE = "notes"
+NOTES_TEXT_PARAM = "http://open-music-kontrollers.ch/lv2/notes#text"
+NOTES_FONT_HEIGHT_PARAM = "http://open-music-kontrollers.ch/lv2/notes#fontHeight"
+NOTES_FONT_HEIGHT = "20"
+PRACTICE_NOTE_XY = (1240.0, 400.0)
+REHEARSAL_NOTE_XY = (1420.0, 70.0)
+# Notes has no audio ports and is never wired into the chain; it is the board's
+# documentation block. Keep each text under the plugin's ~450-character limit,
+# and keep its XY off the chain and wires so the whole note stays readable.
+PRACTICE_NOTE_TEXT = (
+    "PRACTICE BACKING\n\n"
+    "Signal: guitar in (capture 1) > NAM > playback 1+2; Audio File > playback 1+2.\n"
+    "Snapshots pick the song.\n"
+    "NAM: Input Lvl, Output Lvl, Quality (Lite/Full).\n"
+    "Audio File: pick the track under Tracks; Volume, Host Sync, Loop Mode (on = repeat whole track), "
+    "On/Off to play. Snapshots start it Off."
+)
+REHEARSAL_NOTE_TEXT = (
+    "REHEARSAL BACKING\n\n"
+    "Signal: guitar in (capture 1) > NAM > playback 1+2; drums, bass, vocals and click > playback 1+2.\n"
+    "Snapshots pick the song and section.\n"
+    "NAM: Input Lvl, Output Lvl, Quality (Lite/Full).\n"
+    "Each player: On/Off starts or pauses it, Volume sets its level; snapshots start all four Off. "
+    "Section snapshots swap only the click file; stems start at 0."
+)
 REHEARSAL_STEMS = ("drums", "bass", "vocals")
 REHEARSAL_PLAYERS = (
     ("drums", "/graph/drums"),
@@ -4291,6 +4317,9 @@ def _rewrite_desktop_snapshots(doc, song_title, user_files, nam_target, audio_ta
     # The empty Default snapshot is dropped so the board opens on a song
     # snapshot; a board whose Default was already removed is accepted as is.
     base_snap = next((s for s in snaps if s.get("name") == "Default"), snaps[0])
+    for snap in snaps:
+        if isinstance(snap, dict):
+            _desktop_prune_snapshot_data(snap, ("nam", "audiofile"))
     base_nam_ports = ((base_snap.get("data") or {}).get("nam") or {}).get("ports") or {}
     prefix = USER_FILES.rstrip("/") + "/"
 
@@ -4343,11 +4372,13 @@ def _rewrite_desktop_snapshots(doc, song_title, user_files, nam_target, audio_ta
             audio_ports["volume"] = 100.0
             audio_ports["host_sync"] = 0.0
             audio_ports["loop_mode"] = 1.0
+        _desktop_set_snapshot_note(snap, PRACTICE_NOTE_TEXT)
 
     return {
         "created_snapshot": created,
         "snapshot_index": song_index,
         "snapshot_names": [s.get("name") for s in snaps],
+        "note": _desktop_note_record(PRACTICE_NOTE_TEXT),
         "nam_levels": {
             "input_level": float(base_nam_ports.get("input_level", 0.0)),
             "output_level": float(base_nam_ports.get("output_level", 0.0)),
@@ -4481,12 +4512,27 @@ def _verify_desktop_bundle(bundle_dir, song_title, nam_target, audio_target, exp
     compact_ttl = " ".join(ttl.split())
     if not re.search(r'doap:name\s+"Practice Backing"', ttl):
         problems.append("TTL title is not %r" % BOARD_TITLE)
-    if "<nam>" not in compact_ttl or "<audiofile>" not in compact_ttl or compact_ttl.count("a ingen:Block") < 2:
-        problems.append("TTL lacks the nam and audiofile plugin blocks")
+    chunks = _ttl_split(ttl)
+    instances = _ttl_plugin_instances(chunks)
+    allowed_instances = {
+        "nam": (NAM_URI,),
+        "audiofile": (AUDIOFILE_URI, AUDIOFILE_PLUS_URI),
+        NOTES_INSTANCE: (NOTES_URI,),
+    }
+    for inst, uri in sorted(instances.items()):
+        if inst not in allowed_instances:
+            problems.append("unexpected plugin block <%s> (%s)" % (inst, uri))
+        elif uri not in allowed_instances[inst]:
+            problems.append("plugin block <%s> has unexpected prototype %s" % (inst, uri))
+    for required in ("nam", "audiofile", NOTES_INSTANCE):
+        if required not in instances:
+            problems.append("TTL lacks the %s plugin block" % required)
     if ("<" + NAM_URI + ">") not in ttl:
         problems.append("missing NAM 2.0 plugin prototype")
-    if ("<" + AUDIOFILE_URI + ">") not in ttl:
+    if ("<" + AUDIOFILE_URI + ">") not in ttl and ("<" + AUDIOFILE_PLUS_URI + ">") not in ttl:
         problems.append("missing Audio File plugin prototype")
+    if ("<" + NOTES_URI + ">") not in ttl:
+        problems.append("missing Notes documentation plugin prototype")
     arcs = [
         ("capture_1", "nam/input"),
         ("nam/output", "playback_1"),
@@ -4497,6 +4543,15 @@ def _verify_desktop_bundle(bundle_dir, song_title, nam_target, audio_target, exp
     for src, dst in arcs:
         if ("ingen:tail <%s> ; ingen:head <%s> ." % (src, dst)) not in compact_ttl:
             problems.append("missing connection %s -> %s" % (src, dst))
+    actual_arcs = _ttl_arc_pairs(chunks)
+    for pair in actual_arcs:
+        if pair not in arcs:
+            problems.append("unexpected connection %s -> %s" % pair)
+    if len(actual_arcs) != len(arcs):
+        problems.append("TTL has %d connections, expected %d" % (len(actual_arcs), len(arcs)))
+
+    expected_note = expected.get("note") or _desktop_note_record(PRACTICE_NOTE_TEXT)
+    allowed_data = {"nam", "audiofile", NOTES_INSTANCE}
 
     snapshots_path = os.path.join(bundle_dir, "snapshots.json")
     if not os.path.isfile(snapshots_path):
@@ -4510,6 +4565,29 @@ def _verify_desktop_bundle(bundle_dir, song_title, nam_target, audio_target, exp
     names = [s.get("name") for s in snaps]
     if names != expected["snapshot_names"]:
         problems.append("snapshot names are %r, expected %r" % (names, expected["snapshot_names"]))
+    for snap in snaps:
+        if not isinstance(snap, dict):
+            continue
+        data = snap.get("data") if isinstance(snap.get("data"), dict) else {}
+        for key in data:
+            if key not in allowed_data:
+                problems.append("snapshot %r has stray plugin data %s" % (snap.get("name"), key))
+        note_plugin = data.get(NOTES_INSTANCE)
+        if not isinstance(note_plugin, dict):
+            problems.append("snapshot %r lacks the Notes documentation block" % (snap.get("name"),))
+            continue
+        params = note_plugin.get("parameters") if isinstance(note_plugin.get("parameters"), dict) else {}
+        text_entry = params.get(NOTES_TEXT_PARAM)
+        if not (isinstance(text_entry, list) and len(text_entry) >= 2
+                and text_entry[0] == expected_note["text"] and text_entry[1] == "s"):
+            problems.append("snapshot %r Notes text does not match the board note" % (snap.get("name"),))
+        font_entry = params.get(NOTES_FONT_HEIGHT_PARAM)
+        want_font = str(expected_note["font_height"])
+        if not (isinstance(font_entry, list) and len(font_entry) >= 2
+                and str(font_entry[0]) == want_font and font_entry[1] == "i"):
+            problems.append("snapshot %r Notes font height is not %s" % (snap.get("name"), want_font))
+        if note_plugin.get("bypassed") is not False:
+            problems.append("snapshot %r Notes should not be bypassed" % (snap.get("name"),))
     matches = [i for i, s in enumerate(snaps) if s.get("name") == snapshot_name]
     if len(matches) != 1:
         raise PipelineError("staged snapshots.json has %d snapshots named %r" % (len(matches), snapshot_name))
@@ -4573,6 +4651,8 @@ def _verify_desktop_bundle(bundle_dir, song_title, nam_target, audio_target, exp
         "nam_ports": {k: nam_ports.get(k) for k in ("input_level", "output_level", "quality_scale")},
         "audio_ports": {k: audio_ports.get(k) for k in ("enabled", "volume", "host_sync", "loop_mode")},
         "audio_bypassed": audio.get("bypassed"),
+        "blocks": [name for name in ("nam", "audiofile", NOTES_INSTANCE) if name in instances],
+        "note": expected_note,
         "connections": ["%s -> %s" % pair for pair in arcs],
         "addressings_json_keys": addr_keys,
     }
@@ -4969,8 +5049,24 @@ PLUS_ONLY_AUDIO_PORTS = ("quad_channels", "seek", "loop_start", "loop_end",
 
 
 def _ttl_split(text):
+    # Group by line-leading subject rather than only blank lines: bundled test
+    # fixtures and some compact writers keep a whole board in one paragraph.
     normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
-    return [chunk for chunk in re.split(r"\n\s*\n", normalized) if chunk.strip()]
+    chunks = []
+    current = []
+    for line in normalized.split("\n"):
+        if not line.strip():
+            if current:
+                chunks.append("\n".join(current).strip("\n"))
+                current = []
+            continue
+        if current and not line[0].isspace() and line.startswith(("@", "<", "_:")):
+            chunks.append("\n".join(current).strip("\n"))
+            current = []
+        current.append(line)
+    if current:
+        chunks.append("\n".join(current).strip("\n"))
+    return [chunk for chunk in chunks if chunk.strip()]
 
 
 def _ttl_chunk_subject(chunk):
@@ -4979,6 +5075,265 @@ def _ttl_chunk_subject(chunk):
         return None
     match = re.match(r"(<[^>]*>|_:[A-Za-z0-9_.-]+)", stripped)
     return match.group(1) if match else None
+
+
+def _ttl_plugin_instances(chunks):
+    instances = {}
+    for chunk in chunks:
+        subject = _ttl_chunk_subject(chunk)
+        if not subject or not subject.startswith("<") or not subject.endswith(">"):
+            continue
+        inner = subject[1:-1]
+        if not inner or "/" in inner or ":" in inner:
+            continue
+        proto = re.search(r"lv2:prototype\s+<([^>]+)>", chunk)
+        if proto and re.search(r"\ba\s+ingen:Block\b", chunk):
+            instances[inner] = proto.group(1)
+    return instances
+
+
+def _ttl_arc_pairs(chunks):
+    pairs = []
+    for chunk in chunks:
+        tail = re.search(r"ingen:tail\s+<([^>]+)>", chunk)
+        head = re.search(r"ingen:head\s+<([^>]+)>", chunk)
+        if tail and head:
+            pairs.append((tail.group(1), head.group(1)))
+    return pairs
+
+
+def _ttl_set_item_list(block, prop, items):
+    if not items:
+        raise PipelineError("cannot write an empty %s list" % prop)
+    pattern = re.compile(
+        r"(\b%s\s+)((?:<[^>]+>|_:[A-Za-z0-9_.-]+)(?:\s*,\s*(?:<[^>]+>|_:[A-Za-z0-9_.-]+))*)(\s*[;.])"
+        % re.escape(prop))
+    joined = " ,\n                ".join(items)
+
+    def repl(match):
+        return match.group(1) + joined + match.group(3)
+
+    updated, count = pattern.subn(repl, block, count=1)
+    if count != 1:
+        raise PipelineError("TTL graph has no %s property to rewrite" % prop)
+    return updated
+
+
+def _ttl_note_chunks(x, y, instance_number):
+    return [
+        ("<%s>\n"
+         "    ingen:canvasX %.1f ;\n"
+         "    ingen:canvasY %.1f ;\n"
+         "    ingen:enabled true ;\n"
+         "    ingen:polyphonic false ;\n"
+         "    lv2:microVersion 0 ;\n"
+         "    lv2:minorVersion 2 ;\n"
+         "    mod:builderVersion 0 ;\n"
+         "    mod:releaseNumber 0 ;\n"
+         "    pedal:instanceLabel \"\" ;\n"
+         "    lv2:port <%s/:bypass> ;\n"
+         "    lv2:prototype <%s> ;\n"
+         "    pedal:instanceNumber %d ;\n"
+         "    pedal:preset <> ;\n"
+         "    a ingen:Block ." % (NOTES_INSTANCE, float(x), float(y), NOTES_INSTANCE, NOTES_URI, int(instance_number))),
+        ("<%s/:bypass>\n"
+         "    ingen:value 0 ;\n"
+         "    a lv2:ControlPort ,\n"
+         "        lv2:InputPort ." % NOTES_INSTANCE),
+    ]
+
+
+def _ttl_rewrite_board(ttl_text, keep, arcs, note_text=None, note_xy=(0.0, 0.0)):
+    """Keep only the board's named plugin blocks and canonical audio arcs.
+
+    Notes is documentation, not audio: its block is recreated without an arc so
+    a copied sample-board note or any other stray component cannot survive.
+    """
+    prefixes = []
+    if "@prefix mod:" not in ttl_text:
+        prefixes.append("@prefix mod:   <http://moddevices.com/ns/mod#> .")
+    if "@prefix pedal:" not in ttl_text:
+        prefixes.append("@prefix pedal: <http://moddevices.com/ns/modpedal#> .")
+    if prefixes:
+        ttl_text = "\n".join(prefixes) + "\n\n" + ttl_text
+    chunks = _ttl_split(ttl_text)
+    instances = _ttl_plugin_instances(chunks)
+    missing = [name for name in keep if name not in instances]
+    if missing:
+        raise PipelineError("board TTL lacks plugin block(s): %s" % ", ".join(missing))
+    kept_order = [name for name in instances if name in keep]
+    kept_chunks = []
+    for chunk in chunks:
+        subject = _ttl_chunk_subject(chunk)
+        if subject is None:
+            kept_chunks.append(chunk)
+            continue
+        if subject.startswith("_:"):
+            if re.search(r"\bingen:tail\b", chunk) and re.search(r"\bingen:head\b", chunk):
+                continue
+            kept_chunks.append(chunk)
+            continue
+        if subject.startswith("<") and subject.endswith(">"):
+            inner = subject[1:-1]
+            if inner and ":" not in inner:
+                if "/" in inner:
+                    if inner.split("/", 1)[0] not in keep:
+                        continue
+                elif inner in instances and inner not in keep:
+                    continue
+        kept_chunks.append(chunk)
+    graph_found = False
+    final_chunks = []
+    for chunk in kept_chunks:
+        if _ttl_chunk_subject(chunk) == "<>":
+            graph_found = True
+            block_items = ["<%s>" % name for name in kept_order]
+            if note_text is not None:
+                block_items.append("<%s>" % NOTES_INSTANCE)
+            chunk = _ttl_set_item_list(chunk, "ingen:block", block_items)
+        final_chunks.append(chunk)
+    if not graph_found:
+        raise PipelineError("board TTL has no graph block <>")
+    arc_chunks = []
+    arc_labels = []
+    for index, (src, dst) in enumerate(arcs, start=1):
+        label = "_:b%d" % index
+        arc_labels.append(label)
+        arc_chunks.append("%s\n    ingen:tail <%s> ;\n    ingen:head <%s> ." % (label, src, dst))
+    updated_graph = []
+    for chunk in final_chunks:
+        if _ttl_chunk_subject(chunk) == "<>":
+            chunk = _ttl_set_item_list(chunk, "ingen:arc", arc_labels)
+        updated_graph.append(chunk)
+    out_chunks = updated_graph + arc_chunks
+    if note_text is not None:
+        numbers = [int(n) for n in re.findall(r"pedal:instanceNumber\s+(\d+)", ttl_text)]
+        next_number = max(numbers) + 1 if numbers else len(instances)
+        out_chunks.extend(_ttl_note_chunks(note_xy[0], note_xy[1], next_number))
+    return "\n\n".join(out_chunks) + "\n"
+
+
+def _desktop_note_record(note_text):
+    return {
+        "instance": NOTES_INSTANCE,
+        "plugin": NOTES_URI,
+        "text": note_text,
+        "font_height": int(NOTES_FONT_HEIGHT),
+    }
+
+
+def _desktop_note_snapshot_plugin(note_text):
+    return {
+        "bypassed": False,
+        "parameters": {
+            NOTES_TEXT_PARAM: [note_text, "s"],
+            NOTES_FONT_HEIGHT_PARAM: [str(NOTES_FONT_HEIGHT), "i"],
+        },
+        "ports": {},
+        "preset": "",
+        "bpm": 120.0,
+        "bpb": 4.0,
+    }
+
+
+def _desktop_set_snapshot_note(snap, note_text):
+    data = snap.get("data")
+    if not isinstance(data, dict):
+        data = {}
+        snap["data"] = data
+    data[NOTES_INSTANCE] = _desktop_note_snapshot_plugin(note_text)
+
+
+def _desktop_prune_snapshot_data(snap, allowed):
+    data = snap.get("data")
+    if not isinstance(data, dict):
+        data = {}
+        snap["data"] = data
+    for key in list(data):
+        if key not in allowed:
+            del data[key]
+
+
+def _desktop_practice_ttl(source_files):
+    main_ttl_name = None
+    for name in sorted(source_files):
+        if not name.endswith(".ttl") or name == "manifest.ttl" or "/" in name:
+            continue
+        text = source_files[name].decode("utf-8", "replace")
+        if re.search(r'doap:name\s+"%s"' % re.escape(BOARD_TITLE), text):
+            main_ttl_name = name
+            break
+    if main_ttl_name is None:
+        for name in sorted(source_files):
+            if name.endswith(".ttl") and "/" not in name and name != "manifest.ttl":
+                main_ttl_name = name
+                break
+    if main_ttl_name is None:
+        raise PipelineError("Practice Backing source bundle has no main TTL")
+    return main_ttl_name, source_files[main_ttl_name].decode("utf-8", "replace")
+
+
+def _desktop_filter_addressings(doc, kept_instances):
+    if not isinstance(doc, dict):
+        return {}
+    filtered = {}
+    for key, item in doc.items():
+        source_match = re.match(r"^/cv/graph/([^/]+)/", key)
+        if source_match and source_match.group(1) not in kept_instances:
+            continue
+        if isinstance(item, list):
+            kept = [addr for addr in item
+                    if not isinstance(addr, dict)
+                    or str(addr.get("instance") or "").replace("/graph/", "", 1) in kept_instances]
+            if item and not kept:
+                continue
+            filtered[key] = kept
+            continue
+        if isinstance(item, dict):
+            addrs = item.get("addrs") or []
+            kept = []
+            for addr in addrs:
+                if not isinstance(addr, dict):
+                    continue
+                inst = str(addr.get("instance") or "").replace("/graph/", "", 1)
+                if inst in kept_instances:
+                    kept.append(addr)
+            if addrs and not kept:
+                continue
+            new_item = dict(item)
+            new_item["addrs"] = kept
+            filtered[key] = new_item
+            continue
+        filtered[key] = item
+    return filtered
+
+
+def _desktop_clean_practice_ttl(ttl_text):
+    instances = _ttl_plugin_instances(_ttl_split(ttl_text))
+    if "nam" not in instances or "audiofile" not in instances:
+        raise PipelineError("Practice Backing TTL lacks nam or audiofile plugin block")
+    if instances["nam"] != NAM_URI:
+        raise PipelineError("Practice Backing TTL has an unexpected NAM prototype %s" % instances["nam"])
+    if instances["audiofile"] not in (AUDIOFILE_URI, AUDIOFILE_PLUS_URI):
+        raise PipelineError("Practice Backing TTL has an unexpected Audio File prototype %s" % instances["audiofile"])
+    keep = {"nam": NAM_URI, "audiofile": instances["audiofile"]}
+    arcs = [
+        ("capture_1", "nam/input"),
+        ("nam/output", "playback_1"),
+        ("nam/output", "playback_2"),
+        ("audiofile/lv2_audio_out_1", "playback_1"),
+        ("audiofile/lv2_audio_out_2", "playback_2"),
+    ]
+    removed = sorted(name for name in instances if name not in keep)
+    ttl = _ttl_rewrite_board(ttl_text, keep, arcs, PRACTICE_NOTE_TEXT, PRACTICE_NOTE_XY)
+    return ttl, {
+        "main_ttl": None,
+        "kept_instances": [name for name in ("nam", "audiofile") if name in instances],
+        "removed_instances": removed,
+        "blocks": ["nam", "audiofile", NOTES_INSTANCE],
+        "connections": ["%s -> %s" % pair for pair in arcs],
+        "note": _desktop_note_record(PRACTICE_NOTE_TEXT),
+    }
 
 
 def _ttl_filter_port_list(block, instance, drop_ports):
@@ -5144,23 +5499,21 @@ def _desktop_adapt_rehearsal_bundle(source_files, available_uris, song_title, re
         raise PipelineError("Rehearsal Backing source bundle has no main TTL")
     text = source_files[main_ttl_name].decode("utf-8", "replace")
     chunks = _ttl_split(text)
-    instance_uris = {}
-    for chunk in chunks:
-        subject = _ttl_chunk_subject(chunk)
-        if not subject or not subject.startswith("<") or not subject.endswith(">"):
-            continue
-        inner = subject[1:-1]
-        if "/" in inner or ":" in inner:
-            continue
-        proto = re.search(r"lv2:prototype\s+<([^>]+)>", chunk)
-        if proto:
-            instance_uris[inner] = proto.group(1)
+    instance_uris = _ttl_plugin_instances(chunks)
     if not instance_uris:
         raise PipelineError("Rehearsal Backing source TTL has no plugin instances")
+    expected_uris = {"nam": (NAM_URI,)}
+    for role in REHEARSAL_PLAYER_NAMES:
+        expected_uris[role] = (AUDIOFILE_URI, AUDIOFILE_PLUS_URI)
+    expected_uris["cycler"] = (STEM_CYCLER_URI,)
+    expected_uris["announcer"] = (ANNOUNCER_URI,)
     keep = {}
     converted = set()
     removed = set()
     for inst, uri in instance_uris.items():
+        if inst not in expected_uris or uri not in expected_uris[inst]:
+            removed.add(inst)
+            continue
         if uri == AUDIOFILE_PLUS_URI and AUDIOFILE_PLUS_URI not in available_uris and AUDIOFILE_URI in available_uris:
             keep[inst] = AUDIOFILE_URI
             converted.add(inst)
@@ -5174,74 +5527,43 @@ def _desktop_adapt_rehearsal_bundle(source_files, available_uris, song_title, re
     if missing_players:
         raise PipelineError("MOD Desktop lacks an Audio File plugin for rehearsal player(s): %s" % (
             ", ".join(missing_players)))
-    ports_by_inst = {}
-    removed_arc_labels = set()
-    new_chunks = []
+    converted_chunks = []
     for chunk in chunks:
         subject = _ttl_chunk_subject(chunk)
         if subject is None:
-            new_chunks.append(chunk)
+            converted_chunks.append(chunk)
             continue
-        if subject.startswith("_:"):
-            tail = re.search(r"ingen:tail\s+<([^>]+)>", chunk)
-            head = re.search(r"ingen:head\s+<([^>]+)>", chunk)
-            drop = False
-            if tail and head:
-                for endpoint in (tail.group(1), head.group(1)):
-                    root = endpoint.split("/", 1)[0]
-                    if root in removed:
-                        drop = True
-                        break
-                    if "/" in endpoint:
-                        inst, sym = endpoint.split("/", 1)
-                        if inst in converted and sym in PLUS_ONLY_AUDIO_PORTS:
-                            drop = True
-                            break
-            if drop:
-                removed_arc_labels.add(subject)
-                continue
-            new_chunks.append(chunk)
-            continue
-        if not subject.startswith("<") or not subject.endswith(">"):
-            new_chunks.append(chunk)
-            continue
-        inner = subject[1:-1]
-        if inner == "":
-            new_chunks.append(chunk)
-            continue
-        if "/" in inner:
-            inst, sym = inner.split("/", 1)
-            if inst in removed:
-                continue
-            if inst in converted and sym in PLUS_ONLY_AUDIO_PORTS:
-                continue
-            new_chunks.append(chunk)
-            continue
-        if ":" in inner:
-            new_chunks.append(chunk)
-            continue
-        if inner in removed:
-            continue
-        if inner in keep:
-            updated = chunk
-            if inner in converted:
-                updated = updated.replace("<%s>" % AUDIOFILE_PLUS_URI, "<%s>" % AUDIOFILE_URI)
-                updated = _ttl_filter_port_list(updated, inner, PLUS_ONLY_AUDIO_PORTS)
-            ports_by_inst[inner] = set(re.findall(r"<%s/([^>]+)>" % re.escape(inner), updated))
-            new_chunks.append(updated)
-            continue
-        new_chunks.append(chunk)
-    final_chunks = []
-    for chunk in new_chunks:
-        if _ttl_chunk_subject(chunk) == "<>":
-            chunk = _ttl_filter_item_list(
-                chunk, "ingen:block",
-                lambda item: item.startswith("<") and item[1:-1] in keep)
-            chunk = _ttl_filter_item_list(
-                chunk, "ingen:arc",
-                lambda item: item.startswith("_:") and item not in removed_arc_labels)
-        final_chunks.append(chunk)
-    out = {DESKTOP_REHEARSAL_TTL_NAME: ("\n\n".join(final_chunks) + "\n").encode("utf-8")}
+        if subject.startswith("<") and subject.endswith(">"):
+            inner = subject[1:-1]
+            if "/" in inner:
+                inst, sym = inner.split("/", 1)
+                if inst in converted and sym in PLUS_ONLY_AUDIO_PORTS:
+                    continue
+            elif inner in converted:
+                chunk = chunk.replace("<%s>" % AUDIOFILE_PLUS_URI, "<%s>" % AUDIOFILE_URI)
+                chunk = _ttl_filter_port_list(chunk, inner, PLUS_ONLY_AUDIO_PORTS)
+        converted_chunks.append(chunk)
+    arcs = [("capture_1", "nam/input"), ("nam/output", "playback_1"),
+            ("nam/output", "playback_2")]
+    for role in REHEARSAL_PLAYER_NAMES:
+        arcs.append((role + "/lv2_audio_out_1", "playback_1"))
+        arcs.append((role + "/lv2_audio_out_2", "playback_2"))
+    if "announcer" in keep:
+        arcs.append(("announcer/out_l", "playback_1"))
+        arcs.append(("announcer/out_r", "playback_2"))
+    rewritten = _ttl_rewrite_board(
+        "\n\n".join(converted_chunks) + "\n", keep, arcs,
+        REHEARSAL_NOTE_TEXT, REHEARSAL_NOTE_XY)
+    out = {DESKTOP_REHEARSAL_TTL_NAME: rewritten.encode("utf-8")}
+    ports_by_inst = {}
+    for chunk in _ttl_split(rewritten):
+        subject = _ttl_chunk_subject(chunk)
+        if subject and subject.startswith("<") and subject.endswith(">"):
+            inner = subject[1:-1]
+            if "/" in inner:
+                inst, sym = inner.split("/", 1)
+                if inst in keep:
+                    ports_by_inst.setdefault(inst, set()).add(sym)
     base_main = os.path.basename(main_ttl_name)
     manifest_name = "manifest.ttl" if "manifest.ttl" in source_files else None
     if manifest_name:
@@ -5406,6 +5728,8 @@ def _desktop_adapt_rehearsal_bundle(source_files, available_uris, song_title, re
             continue
         seen_names.add(name)
         final_snaps.append(snap)
+    for snap in final_snaps:
+        _desktop_set_snapshot_note(snap, REHEARSAL_NOTE_TEXT)
     snap_doc["snapshots"] = final_snaps
     final_names = [snap.get("name") for snap in final_snaps]
     if expected_names and expected_names[0] in final_names:
@@ -5420,6 +5744,9 @@ def _desktop_adapt_rehearsal_bundle(source_files, available_uris, song_title, re
         "kept_instances": sorted(keep),
         "converted_instances": sorted(converted),
         "removed_instances": sorted(removed),
+        "blocks": [name for name in instance_uris if name in keep] + [NOTES_INSTANCE],
+        "note": _desktop_note_record(REHEARSAL_NOTE_TEXT),
+        "connections": ["%s -> %s" % pair for pair in arcs],
         "snapshot_names": [snap.get("name") for snap in final_snaps],
         "song_snapshot_names": expected_names,
         "dropped_addressings": dropped_addr_keys,
@@ -5449,13 +5776,23 @@ def _verify_desktop_rehearsal_bundle(bundle_dir, song_title, nam_target, nam_lev
     for forbidden in (STEM_CYCLER_URI, ANNOUNCER_URI, AUDIOFILE_PLUS_URI):
         if forbidden not in available_uris and ("<" + forbidden + ">") in ttl_text:
             problems.append("TTL still names unsupported plugin %s" % forbidden)
-    instance_uris = {}
-    for chunk in _ttl_split(ttl_text):
-        subject = _ttl_chunk_subject(chunk)
-        proto = re.search(r"lv2:prototype\s+<([^>]+)>", chunk)
-        if (subject and subject.startswith("<") and subject.endswith(">")
-                and "/" not in subject[1:-1] and proto):
-            instance_uris[subject[1:-1]] = proto.group(1)
+    ttl_chunks = _ttl_split(ttl_text)
+    instance_uris = _ttl_plugin_instances(ttl_chunks)
+    allowed_instances = {"nam": (NAM_URI,), NOTES_INSTANCE: (NOTES_URI,)}
+    for role in REHEARSAL_PLAYER_NAMES:
+        allowed_instances[role] = (AUDIOFILE_URI, AUDIOFILE_PLUS_URI)
+    allowed_instances["cycler"] = (STEM_CYCLER_URI,)
+    allowed_instances["announcer"] = (ANNOUNCER_URI,)
+    for inst, uri in sorted(instance_uris.items()):
+        if inst not in allowed_instances:
+            problems.append("unexpected plugin block <%s> (%s)" % (inst, uri))
+        elif uri not in allowed_instances[inst]:
+            problems.append("plugin block <%s> has unexpected prototype %s" % (inst, uri))
+    for required in ("nam", NOTES_INSTANCE) + REHEARSAL_PLAYER_NAMES:
+        if required not in instance_uris:
+            problems.append("TTL lacks the %s plugin block" % required)
+    if NOTES_URI not in [uri for uri in instance_uris.values()]:
+        problems.append("missing Notes documentation plugin prototype")
     if ("<" + NAM_URI + ">") not in ttl_text:
         problems.append("missing NAM plugin prototype")
     if ("<" + AUDIOFILE_URI + ">") not in ttl_text and AUDIOFILE_URI in available_uris:
@@ -5468,6 +5805,15 @@ def _verify_desktop_rehearsal_bundle(bundle_dir, song_title, nam_target, nam_lev
     for src, dst in arcs:
         if ("ingen:tail <%s> ; ingen:head <%s> ." % (src, dst)) not in compact:
             problems.append("missing connection %s -> %s" % (src, dst))
+    allowed_arcs = list(arcs)
+    if "announcer" in instance_uris:
+        allowed_arcs += [("announcer/out_l", "playback_1"), ("announcer/out_r", "playback_2")]
+    for pair in _ttl_arc_pairs(ttl_chunks):
+        if pair not in allowed_arcs:
+            problems.append("unexpected connection %s -> %s" % pair)
+    if len(_ttl_arc_pairs(ttl_chunks)) != len(allowed_arcs):
+        problems.append("TTL has %d connections, expected %d" % (
+            len(_ttl_arc_pairs(ttl_chunks)), len(allowed_arcs)))
     for role in REHEARSAL_PLAYER_NAMES:
         if ("<%s>" % role) not in ttl_text:
             problems.append("TTL lacks %s plugin block" % role)
@@ -5482,6 +5828,31 @@ def _verify_desktop_rehearsal_bundle(bundle_dir, song_title, nam_target, nam_lev
     expected_names = [entry["snapshot_name"] for entry in entries]
     if any(name == "Default" for name in names):
         problems.append("staged snapshots.json still has a Default snapshot")
+    expected_note = _desktop_note_record(REHEARSAL_NOTE_TEXT)
+    allowed_data = set(instance_uris)
+    for snap in snaps:
+        if not isinstance(snap, dict):
+            continue
+        data = snap.get("data") if isinstance(snap.get("data"), dict) else {}
+        for key in data:
+            if key not in allowed_data:
+                problems.append("snapshot %r has stray plugin data %s" % (snap.get("name"), key))
+        note_plugin = data.get(NOTES_INSTANCE)
+        if not isinstance(note_plugin, dict):
+            problems.append("snapshot %r lacks the Notes documentation block" % (snap.get("name"),))
+        else:
+            params = note_plugin.get("parameters") if isinstance(note_plugin.get("parameters"), dict) else {}
+            text_entry = params.get(NOTES_TEXT_PARAM)
+            if not (isinstance(text_entry, list) and len(text_entry) >= 2
+                    and text_entry[0] == expected_note["text"] and text_entry[1] == "s"):
+                problems.append("snapshot %r Notes text does not match the board note" % (snap.get("name"),))
+            font_entry = params.get(NOTES_FONT_HEIGHT_PARAM)
+            want_font = str(expected_note["font_height"])
+            if not (isinstance(font_entry, list) and len(font_entry) >= 2
+                    and str(font_entry[0]) == want_font and font_entry[1] == "i"):
+                problems.append("snapshot %r Notes font height is not %s" % (snap.get("name"), want_font))
+            if note_plugin.get("bypassed") is not False:
+                problems.append("snapshot %r Notes should not be bypassed" % (snap.get("name"),))
     song_positions = []
     for entry in entries:
         title = entry["snapshot_name"]
@@ -5547,7 +5918,7 @@ def _verify_desktop_rehearsal_bundle(bundle_dir, song_title, nam_target, nam_lev
         addr_keys = sorted(addr.keys())
         for key in addr_keys:
             if key.startswith("/cv/graph/") and not any(
-                    key.startswith("/cv/graph/%s/" % inst) for inst in instance_uris):
+                    key.startswith("/cv/graph/%s/" % inst) for inst in instance_uris if inst != NOTES_INSTANCE):
                 problems.append("addressings.json still names unsupported CV source %s" % key)
     else:
         problems.append("bundle has no addressings.json")
@@ -5562,6 +5933,8 @@ def _verify_desktop_rehearsal_bundle(bundle_dir, song_title, nam_target, nam_lev
         "song_snapshots": {entry["snapshot_name"]: names.index(entry["snapshot_name"])
                            for entry in entries if entry["snapshot_name"] in names},
         "players": list(REHEARSAL_PLAYER_NAMES),
+        "blocks": sorted(instance_uris),
+        "note": expected_note,
         "connections": ["%s -> %s" % pair for pair in arcs],
         "addressings_json_keys": addr_keys,
         "expected_snapshots": expected_names,
@@ -5605,6 +5978,25 @@ def cmd_desktop(args):
         source_files, converted_from_plus = _desktop_source_files_for_stock(source_files)
         if converted_from_plus:
             print("Converted Audio File Plus source bundle to stock Audio File for MOD Desktop")
+        ttl_name, practice_ttl = _desktop_practice_ttl(source_files)
+        cleaned_ttl, practice_adapt = _desktop_clean_practice_ttl(practice_ttl)
+        practice_adapt["main_ttl"] = ttl_name
+        source_files[ttl_name] = cleaned_ttl.encode("utf-8")
+        for extra_ttl in list(source_files):
+            if (extra_ttl.endswith(".ttl") and "/" not in extra_ttl
+                    and extra_ttl not in ("manifest.ttl", ttl_name)):
+                del source_files[extra_ttl]
+        if practice_adapt["removed_instances"]:
+            print("MOD Desktop practice omitted unrelated plugins: %s" %
+                  ", ".join(practice_adapt["removed_instances"]))
+        if "addressings.json" in source_files:
+            try:
+                addr_doc = json.loads(source_files["addressings.json"].decode("utf-8"))
+            except ValueError:
+                addr_doc = {}
+            filtered_addr = _desktop_filter_addressings(addr_doc, {"nam", "audiofile"})
+            source_files["addressings.json"] = (
+                json.dumps(filtered_addr, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         if "snapshots.json" not in source_files:
             raise PipelineError("source bundle %s has no snapshots.json" % source_bundle)
         try:
@@ -5648,7 +6040,7 @@ def cmd_desktop(args):
                 {"unchanged": "leave unchanged", "replaced": "replace", "written": "write"}[bundle_action],
                 target_bundle, source_desc, snapshot_info["snapshot_names"], snapshot_name,
                 snapshot_info["snapshot_index"], " (new)" if snapshot_info["created_snapshot"] else ""))
-            print("dry-run: would verify snapshots.json, both staged paths, the five connections and TTL title")
+            print("dry-run: would verify snapshots.json, both staged paths, the three blocks (NAM, Audio File, Notes), the five connections and TTL title")
             live_probe = None
             mod_url = getattr(args, "mod_url", None) or DESKTOP_URL
             try:
@@ -5670,8 +6062,9 @@ def cmd_desktop(args):
             verified["audio_ports"]["host_sync"], verified["audio_ports"]["loop_mode"],
             verified["nam_ports"]["input_level"], verified["nam_ports"]["output_level"],
             verified["nam_ports"]["quality_scale"]))
-        print("Verified TTL: title %r, two plugin blocks, five connections in %s" % (
-            verified["title"], verified["ttl_name"]))
+        print("Verified TTL: title %r, blocks %s, five connections in %s" % (
+            verified["title"], ", ".join(verified["blocks"]), verified["ttl_name"]))
+        print("Verified Notes: %d-character Practice Backing note in every snapshot" % len(verified["note"]["text"]))
 
         live = _verify_desktop_live(
             getattr(args, "mod_url", None) or DESKTOP_URL, paths["pedalboards"],
@@ -5692,6 +6085,9 @@ def cmd_desktop(args):
         "bundle": target_bundle,
         "bundle_source": source_desc,
         "bundle_sha256": bundle_sha,
+        "removed_instances": practice_adapt["removed_instances"],
+        "blocks": verified["blocks"],
+        "note": verified["note"],
         "user_files": {
             "dir": paths["user_files"],
             "nam": {
@@ -5911,6 +6307,8 @@ def _mirror_rehearsal_to_desktop(args, song_dir, song_title, state, print_check=
             print("MOD Desktop rehearsal live check: %d snapshot(s) loaded" % len(live.get("checks") or []))
         else:
             print("MOD Desktop rehearsal not checked live: %s" % live.get("reason"))
+        print("MOD Desktop rehearsal note: %d characters in every snapshot" %
+              len(verified["note"]["text"]))
         record = {
             "status": "mirrored",
             "board": REHEARSAL_BOARD_TITLE,
@@ -5920,6 +6318,8 @@ def _mirror_rehearsal_to_desktop(args, song_dir, song_title, state, print_check=
             "bundle_action": bundle_action,
             "removed_instances": adaptation["removed_instances"],
             "converted_instances": adaptation["converted_instances"],
+            "blocks": verified["blocks"],
+            "note": verified["note"],
             "plugins": adaptation["plugins"],
             "snapshots": adaptation["snapshot_names"],
             "song_snapshots": adaptation["song_snapshot_names"],

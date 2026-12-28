@@ -44,6 +44,8 @@ def _make_install(root, include_audiofile=True, include_audiofile_plus=False):
     if include_audiofile_plus:
         lines.append("<%s> a lv2:Plugin ." % gp.AUDIOFILE_PLUS_URI)
     _write(carla_manifest, "\n".join(lines) + "\n")
+    notes_manifest = os.path.join(root, "plugins", "notes.lv2", "manifest.ttl")
+    _write(notes_manifest, "<%s> a lv2:Plugin .\n" % gp.NOTES_URI)
     return root
 
 
@@ -437,6 +439,19 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
         self.assertEqual(info["removed_instances"], ["announcer", "cycler"])
         self.assertEqual(info["converted_instances"], ["bass", "click", "drums", "vocals"])
         self.assertEqual(info["kept_instances"], ["bass", "click", "drums", "nam", "vocals"])
+        self.assertEqual(info["blocks"], ["nam", "drums", "bass", "vocals", "click", "notes"])
+        self.assertEqual(gp._ttl_plugin_instances(gp._ttl_split(ttl)), {
+            "nam": gp.NAM_URI,
+            "drums": gp.AUDIOFILE_URI,
+            "bass": gp.AUDIOFILE_URI,
+            "vocals": gp.AUDIOFILE_URI,
+            "click": gp.AUDIOFILE_URI,
+            "notes": gp.NOTES_URI,
+        })
+        self.assertIn("<notes>", ttl)
+        self.assertIn("<%s>" % gp.NOTES_URI, ttl)
+        self.assertNotIn("Audition/Download", ttl)
+        self.assertEqual(len(gp._ttl_arc_pairs(gp._ttl_split(ttl))), 11)
         compact = " ".join(ttl.split())
         self.assertNotIn("ingen:tail <announcer/out_l>", compact)
         self.assertNotIn("<drums/seek>", ttl)
@@ -455,7 +470,23 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
             "Whole - Rehearsal - AYGGMW", WHOLE, INTRO, VERSE])
         self.assertEqual(doc["current"], names.index(WHOLE))
         whole = doc["snapshots"][names.index(WHOLE)]
-        self.assertEqual(set(whole["data"]), set(("nam",) + gp.REHEARSAL_PLAYER_NAMES))
+        self.assertEqual(set(whole["data"]), set(("nam",) + gp.REHEARSAL_PLAYER_NAMES + ("notes",)))
+        self.assertEqual(whole["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM],
+                         [gp.REHEARSAL_NOTE_TEXT, "s"])
+        self.assertEqual(whole["data"]["notes"]["parameters"][gp.NOTES_FONT_HEIGHT_PARAM],
+                         [gp.NOTES_FONT_HEIGHT, "i"])
+        self.assertFalse(whole["data"]["notes"]["bypassed"])
+        for snap in doc["snapshots"]:
+            self.assertEqual(snap["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM][0],
+                             gp.REHEARSAL_NOTE_TEXT)
+        note_text = whole["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM][0]
+        self.assertIn("REHEARSAL BACKING", note_text)
+        self.assertIn("drums, bass, vocals and click", note_text)
+        self.assertIn("Each player: On/Off", note_text)
+        self.assertIn("Section snapshots swap only the click file; stems start at 0.", note_text)
+        self.assertLessEqual(len(note_text), 450)
+        self.assertNotIn("tone3000", note_text.lower())
+        self.assertNotEqual(note_text, gp.PRACTICE_NOTE_TEXT)
         self.assertEqual(whole["data"]["nam"]["bypassed"], False)
         self.assertEqual(whole["data"]["nam"]["ports"]["input_level"], 1.25)
         self.assertEqual(whole["data"]["nam"]["ports"]["output_level"], -0.75)
@@ -473,6 +504,69 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
         self.assertEqual(ay["data"]["drums"]["bypassed"], True)
         self.assertNotIn("seek", ay["data"]["drums"]["ports"])
         self.assertTrue(ay["data"]["nam"]["parameters"][gp.NAM_MODEL_PARAM][0].startswith(self.user_files))
+
+    def test_adapt_prunes_available_stray_blocks_and_replaces_copied_note(self):
+        polluted = os.path.join(self.tmp, "polluted_rehearsal")
+        shutil.copytree(self.source, polluted)
+        ttl_path = os.path.join(polluted, "Rehearsal_Backin.ttl")
+        with open(ttl_path, encoding="utf-8") as fh:
+            ttl = fh.read()
+        ttl = ttl.replace("    ingen:block <nam> ,",
+                          "    ingen:block <nam> ,\n                <Eq10> ,\n                <notes> ,")
+        ttl = ttl.replace("              _:b13 ;", "              _:b13 ,\n              _:b14 ;")
+        stray_blocks = (
+            "<Eq10>\n    lv2:prototype <urn:example:eq10> ;\n    a ingen:Block .\n\n"
+            "<Eq10/input>\n    a lv2:AudioPort ,\n        lv2:InputPort .\n\n"
+            "<notes>\n    lv2:prototype <%s> ;\n    a ingen:Block .\n\n"
+            "<notes/:bypass>\n    a lv2:ControlPort ,\n        lv2:InputPort ."
+            % gp.NOTES_URI)
+        ttl = stray_blocks + "\n\n" + ttl.replace(
+            "_:b13\n    ingen:tail <announcer/out_r> ;\n    ingen:head <playback_2> .",
+            "_:b13\n    ingen:tail <announcer/out_r> ;\n    ingen:head <playback_2> .\n\n"
+            "_:b14\n    ingen:tail <capture_1> ;\n    ingen:head <Eq10/input> .")
+        with open(ttl_path, "w", encoding="utf-8") as fh:
+            fh.write(ttl)
+        snap_path = os.path.join(polluted, "snapshots.json")
+        with open(snap_path, encoding="utf-8") as fh:
+            snap_doc = json.load(fh)
+        for snap in snap_doc["snapshots"]:
+            snap["data"]["Eq10"] = {"bypassed": False, "parameters": {}, "ports": {}}
+            snap["data"]["notes"] = {
+                "bypassed": False,
+                "parameters": {
+                    gp.NOTES_TEXT_PARAM: [
+                        "To use the Neural Amp Modeler, download from tone3000.com", "s"],
+                    gp.NOTES_FONT_HEIGHT_PARAM: ["25", "i"],
+                },
+                "ports": {},
+            }
+        with open(snap_path, "w", encoding="utf-8") as fh:
+            json.dump(snap_doc, fh, indent=2)
+        source_files = gp._read_bundle_tree(polluted)
+        out, info = gp._desktop_adapt_rehearsal_bundle(
+            source_files, {gp.NAM_URI, gp.AUDIOFILE_URI, "urn:example:eq10", gp.NOTES_URI}, SONG,
+            self.state["rehearsal"], self.user_files, self.nam_target,
+            self.state["rehearsal"]["nam_levels"])
+        self.assertIn("Eq10", info["removed_instances"])
+        self.assertIn("notes", info["removed_instances"])
+        ttl = out[gp.DESKTOP_REHEARSAL_TTL_NAME].decode("utf-8")
+        self.assertEqual(gp._ttl_plugin_instances(gp._ttl_split(ttl)), {
+            "nam": gp.NAM_URI,
+            "drums": gp.AUDIOFILE_URI,
+            "bass": gp.AUDIOFILE_URI,
+            "vocals": gp.AUDIOFILE_URI,
+            "click": gp.AUDIOFILE_URI,
+            "notes": gp.NOTES_URI,
+        })
+        self.assertEqual(len(gp._ttl_arc_pairs(gp._ttl_split(ttl))), 11)
+        self.assertNotIn("Eq10", ttl)
+        self.assertNotIn("tone3000", ttl)
+        doc = json.loads(out["snapshots.json"])
+        for snap in doc["snapshots"]:
+            self.assertEqual(set(snap["data"]), set(("nam",) + gp.REHEARSAL_PLAYER_NAMES + ("notes",)))
+            self.assertEqual(snap["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM],
+                             [gp.REHEARSAL_NOTE_TEXT, "s"])
+            self.assertNotIn("tone3000", json.dumps(snap))
 
     def test_verify_rejects_unconverted_plus_ports_or_missing_connection(self):
         source_files = gp._read_bundle_tree(self.source)
@@ -726,6 +820,22 @@ class PracticeDesktopMirrorTests(unittest.TestCase):
             doc = json.load(fh)
         self.assertEqual([s["name"] for s in doc["snapshots"]], ["AYGGMW", "WICA"])
         self.assertEqual(doc["current"], 1)
+        for snap in doc["snapshots"]:
+            self.assertEqual(set(snap["data"]), {"nam", "audiofile", "notes"})
+            self.assertEqual(snap["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM],
+                             [gp.PRACTICE_NOTE_TEXT, "s"])
+        note_text = doc["snapshots"][0]["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM][0]
+        self.assertIn("PRACTICE BACKING", note_text)
+        self.assertIn("Audio File: pick the track under Tracks", note_text)
+        self.assertIn("Snapshots pick the song.", note_text)
+        self.assertLessEqual(len(note_text), 450)
+        self.assertNotIn("tone3000", note_text.lower())
+        self.assertNotEqual(note_text, gp.REHEARSAL_NOTE_TEXT)
+        with open(os.path.join(bundle, "Practice_Backing.ttl"), encoding="utf-8") as fh:
+            ttl = fh.read()
+        self.assertEqual(gp._ttl_plugin_instances(gp._ttl_split(ttl)), {
+            "nam": gp.NAM_URI, "audiofile": gp.AUDIOFILE_URI, "notes": gp.NOTES_URI})
+        self.assertEqual(len(gp._ttl_arc_pairs(gp._ttl_split(ttl))), 5)
         self.assertTrue(os.path.isfile(os.path.join(
             self.data, "user-files", gp.NAM_FOLDER,
             "Green Day - When I Come Around (Tone3000 96546 807422).nam")))
@@ -736,11 +846,86 @@ class PracticeDesktopMirrorTests(unittest.TestCase):
             saved = json.load(fh)
         self.assertEqual(saved["desktop"]["snapshot_name"], "WICA")
         self.assertEqual(saved["desktop"]["snapshot_index"], 1)
+        self.assertEqual(saved["desktop"]["removed_instances"], [])
+        self.assertEqual(saved["desktop"]["blocks"], ["nam", "audiofile", "notes"])
+        self.assertEqual(saved["desktop"]["note"]["text"], gp.PRACTICE_NOTE_TEXT)
         self.assertEqual(saved["desktop"]["nam_capture"]["name"], "Marshall SLP1959 DOOKIE/CRUNCH MOD")
         self.assertFalse(saved["desktop"]["nam_capture"]["near_linear"])
         self.assertEqual(saved["desktop"]["tone_warnings"], [])
         self.assertEqual(saved["desktop_mirror"]["practice"]["status"], "mirrored")
         self.assertFalse(saved["desktop"]["live"]["available"])
+
+    def test_practice_mirror_prunes_stray_blocks_and_replaces_copied_note(self):
+        polluted = os.path.join(self.tmp, "polluted-practice")
+        shutil.copytree(self.source, polluted)
+        bundle_src = os.path.join(polluted, gp.DESKTOP_BUNDLE_NAME)
+        ttl_path = os.path.join(bundle_src, "Practice_Backing.ttl")
+        with open(ttl_path, encoding="utf-8") as fh:
+            ttl = fh.read()
+        ttl = ttl.replace(
+            "    ingen:block <nam> , <audiofile> ;",
+            "    ingen:block <nam> , <audiofile> , <Eq10> , <notes> ;")
+        ttl = ttl.replace(
+            "    ingen:arc _:b1 , _:b2 , _:b3 , _:b4 , _:b5 .",
+            "    ingen:arc _:b1 , _:b2 , _:b3 , _:b4 , _:b5 , _:b6 , _:b7 .")
+        ttl += ("\n<Eq10> a ingen:Block ; lv2:prototype <urn:example:eq10> .\n"
+                "<Eq10/input> a lv2:AudioPort , lv2:InputPort .\n"
+                "<notes> a ingen:Block ; lv2:prototype <%s> .\n"
+                "_:b6 ingen:tail <capture_1> ; ingen:head <Eq10/input> .\n"
+                "_:b7 ingen:tail <notes/out> ; ingen:head <playback_1> .\n" % gp.NOTES_URI)
+        with open(ttl_path, "w", encoding="utf-8") as fh:
+            fh.write(ttl)
+        snap_path = os.path.join(bundle_src, "snapshots.json")
+        with open(snap_path, encoding="utf-8") as fh:
+            snap_doc = json.load(fh)
+        for snap in snap_doc["snapshots"]:
+            snap["data"]["Eq10"] = {"bypassed": False, "parameters": {}, "ports": {}}
+            snap["data"]["notes"] = {
+                "bypassed": False,
+                "parameters": {
+                    gp.NOTES_TEXT_PARAM: ["Audition/Download from tone3000.com", "s"],
+                    gp.NOTES_FONT_HEIGHT_PARAM: ["25", "i"],
+                },
+                "ports": {},
+            }
+        with open(snap_path, "w", encoding="utf-8") as fh:
+            json.dump(snap_doc, fh, indent=2)
+        addr_path = os.path.join(bundle_src, "addressings.json")
+        with open(addr_path, "w", encoding="utf-8") as fh:
+            json.dump({"/bpm": [], "/cv/graph/Eq10/level": {
+                "name": "Stray", "addrs": [{"instance": "/graph/Eq10", "port": "level"}]}}, fh)
+        args = copy.copy(self.args)
+        args.bundle_source = polluted
+        record = gp._mirror_practice_to_desktop(args, self.song_dir, SONG, self.state)
+        self.assertEqual(record["status"], "mirrored")
+        bundle = os.path.join(self.data, "pedalboards", gp.DESKTOP_BUNDLE_NAME)
+        with open(os.path.join(bundle, "Practice_Backing.ttl"), encoding="utf-8") as fh:
+            staged_ttl = fh.read()
+        self.assertEqual(gp._ttl_plugin_instances(gp._ttl_split(staged_ttl)), {
+            "nam": gp.NAM_URI, "audiofile": gp.AUDIOFILE_URI, "notes": gp.NOTES_URI})
+        self.assertEqual(gp._ttl_arc_pairs(gp._ttl_split(staged_ttl)), [
+            ("capture_1", "nam/input"),
+            ("nam/output", "playback_1"),
+            ("nam/output", "playback_2"),
+            ("audiofile/lv2_audio_out_1", "playback_1"),
+            ("audiofile/lv2_audio_out_2", "playback_2"),
+        ])
+        self.assertNotIn("Eq10", staged_ttl)
+        self.assertNotIn("tone3000", staged_ttl)
+        with open(os.path.join(bundle, "snapshots.json"), encoding="utf-8") as fh:
+            staged_doc = json.load(fh)
+        for snap in staged_doc["snapshots"]:
+            self.assertEqual(set(snap["data"]), {"nam", "audiofile", "notes"})
+            self.assertEqual(snap["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM],
+                             [gp.PRACTICE_NOTE_TEXT, "s"])
+            self.assertNotIn("tone3000", json.dumps(snap))
+        with open(os.path.join(bundle, "addressings.json"), encoding="utf-8") as fh:
+            self.assertEqual(sorted(json.load(fh)), ["/bpm"])
+        with open(os.path.join(self.song_dir, "practice.json"), encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertIn("Eq10", saved["desktop"]["removed_instances"])
+        self.assertIn("notes", saved["desktop"]["removed_instances"])
+        self.assertEqual(saved["desktop"]["note"]["text"], gp.PRACTICE_NOTE_TEXT)
 
     def test_practice_mirror_skips_when_desktop_unavailable(self):
         self.args.mod_desktop_dir = os.path.join(self.tmp, "no-desktop")

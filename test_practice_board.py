@@ -350,12 +350,15 @@ class DesktopSnapshotTests(unittest.TestCase):
         ttl = [
             "@prefix doap: <http://usefulinc.com/ns/doap#> .",
             "@prefix ingen: <http://drobilla.net/ns/ingen#> .",
+            "@prefix lv2: <http://lv2plug.in/ns/lv2core#> .",
             '<http://example.org/practice> doap:name "%s" ;' % gp.BOARD_TITLE,
-            "    ingen:block <nam>, <audiofile> .",
-            "<nam> a ingen:Block .",
-            "<audiofile> a ingen:Block .",
+            "    ingen:block <nam>, <audiofile>, <notes> .",
+            "<nam> a ingen:Block ; lv2:prototype <%s> ." % gp.NAM_URI,
+            "<audiofile> a ingen:Block ; lv2:prototype <%s> ." % gp.AUDIOFILE_URI,
+            "<notes> a ingen:Block ; lv2:prototype <%s> ." % gp.NOTES_URI,
             "<%s> a lv2:Plugin ." % gp.NAM_URI,
             "<%s> a lv2:Plugin ." % gp.AUDIOFILE_URI,
+            "<%s> a lv2:Plugin ." % gp.NOTES_URI,
         ]
         for src, dst in arcs:
             ttl.append("<%s> ingen:tail <%s> ; ingen:head <%s> ." % (src, src, dst))
@@ -388,6 +391,52 @@ class DesktopSnapshotTests(unittest.TestCase):
         with self.assertRaises(gp.PipelineError) as ctx:
             gp._verify_desktop_bundle(bundle_dir, SONG, self.nam_target, self.audio_target, info)
         self.assertIn("Default snapshot", str(ctx.exception))
+
+    def test_rewrite_replaces_copied_note_and_prunes_stray_snapshot_data(self):
+        song = _song_snapshot()
+        song["data"]["Eq10"] = {"bypassed": False, "parameters": {}, "ports": {}}
+        song["data"]["notes"] = {
+            "bypassed": False,
+            "parameters": {
+                gp.NOTES_TEXT_PARAM: ["Audition/Download the NAM model from tone3000.com", "s"],
+                gp.NOTES_FONT_HEIGHT_PARAM: ["25", "i"],
+            },
+            "ports": {},
+        }
+        doc = {"current": 0, "snapshots": [song]}
+        gp._rewrite_desktop_snapshots(doc, SONG, self.user_files, self.nam_target, self.audio_target)
+        staged = doc["snapshots"][0]["data"]
+        self.assertEqual(set(staged), {"nam", "audiofile", "notes"})
+        note = staged["notes"]
+        self.assertFalse(note["bypassed"])
+        self.assertEqual(note["parameters"][gp.NOTES_TEXT_PARAM], [gp.PRACTICE_NOTE_TEXT, "s"])
+        self.assertEqual(note["parameters"][gp.NOTES_FONT_HEIGHT_PARAM], [gp.NOTES_FONT_HEIGHT, "i"])
+        self.assertNotIn("tone3000", json.dumps(doc))
+
+    def test_verify_desktop_bundle_rejects_copied_nam_note(self):
+        doc = {"current": 0, "snapshots": [_song_snapshot()]}
+        info = gp._rewrite_desktop_snapshots(doc, SONG, self.user_files, self.nam_target, self.audio_target)
+        doc["snapshots"][0]["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM][0] = (
+            "Download models from tone3000.com and copy them to the File Manager")
+        bundle_dir = self._staged_bundle(doc)
+        with self.assertRaises(gp.PipelineError) as ctx:
+            gp._verify_desktop_bundle(bundle_dir, SONG, self.nam_target, self.audio_target, info)
+        self.assertIn("Notes", str(ctx.exception))
+
+    def test_verify_desktop_bundle_rejects_extra_plugin_block(self):
+        doc = {"current": 0, "snapshots": [_song_snapshot()]}
+        info = gp._rewrite_desktop_snapshots(doc, SONG, self.user_files, self.nam_target, self.audio_target)
+        bundle_dir = self._staged_bundle(doc)
+        ttl_path = os.path.join(bundle_dir, "Practice_Backing.ttl")
+        with open(ttl_path, encoding="utf-8") as fh:
+            ttl = fh.read()
+        ttl = ttl.replace("<nam>, <audiofile>, <notes>", "<nam>, <audiofile>, <notes>, <Eq10>")
+        ttl += "\n<Eq10> a ingen:Block ; lv2:prototype <urn:example:eq10> .\n"
+        with open(ttl_path, "w", encoding="utf-8") as fh:
+            fh.write(ttl)
+        with self.assertRaises(gp.PipelineError) as ctx:
+            gp._verify_desktop_bundle(bundle_dir, SONG, self.nam_target, self.audio_target, info)
+        self.assertIn("unexpected plugin block", str(ctx.exception))
 
 
 if __name__ == "__main__":
