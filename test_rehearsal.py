@@ -1196,6 +1196,38 @@ class LiveHelperStateTests(unittest.TestCase):
         self.assertEqual(bits, 0)
         live._assert_player_state(sample, 0, "host sample", "enabled")
 
+    def test_spread_report_ignores_single_monitor_feedback_spike(self):
+        import test_rehearsal_live as live
+        samples = [
+            {"spread": {"spread_frames": 90.0}},
+            {"spread": {"spread_frames": 6468.14}},
+            {"spread": {"spread_frames": 120.0}},
+        ]
+        report = live._spread_report(samples, 4410.0)
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["max_spread_frames"], 120.0)
+        self.assertEqual(report["max_sample_spread_frames"], 6468.14)
+        self.assertEqual(report["isolated_spike_frames"], [6468.14])
+        self.assertEqual(report["sustained_spread_frames"], [])
+
+    def test_spread_report_fails_sustained_or_edge_spikes(self):
+        import test_rehearsal_live as live
+        sustained = [
+            {"spread": {"spread_frames": 90.0}},
+            {"spread": {"spread_frames": 5000.0}},
+            {"spread": {"spread_frames": 6000.0}},
+            {"spread": {"spread_frames": 110.0}},
+        ]
+        report = live._spread_report(sustained, 4410.0)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["sustained_spread_frames"], [5000.0, 6000.0])
+        self.assertEqual(report["isolated_spike_frames"], [])
+        edge = [{"spread": {"spread_frames": 5000.0}}, {"spread": {"spread_frames": 100.0}}]
+        report = live._spread_report(edge, 4410.0)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["sustained_spread_frames"], [5000.0])
+        self.assertEqual(live._spread_report([], 4410.0)["ok"], False)
+
     def test_bypass_mode_reads_bypass_off_and_accepts_state_zero(self):
         import test_rehearsal_live as live
         sample = self._live(
@@ -1481,6 +1513,51 @@ class CyclerNeutralTests(unittest.TestCase):
             (gp.STEM_CYCLER_INSTANCE + "/tag", 1.0), ("sleep", 0.15),
             (gp.STEM_CYCLER_INSTANCE + "/tag", 0.0),
         ])
+
+    def test_park_cycler_for_new_snapshot_bounces_the_live_tag(self):
+        events = []
+        originals = (gp._read_rehearsal_live, gp._modui_param_set, gp.time.sleep)
+        gp._read_rehearsal_live = lambda base, settle=0.25: (
+            events.append(("read", base)) or {"cycler": {"ports": {"tag": 1.0}}})
+        gp._modui_param_set = lambda s, o, port, value: events.append((port, value))
+        gp.time.sleep = lambda seconds: events.append(("sleep", seconds))
+        try:
+            gp._park_cycler_for_snapshot("http://test", "sender", "observer")
+        finally:
+            gp._read_rehearsal_live, gp._modui_param_set, gp.time.sleep = originals
+        self.assertEqual(events, [
+            ("read", "http://test"),
+            (gp.STEM_CYCLER_INSTANCE + "/tag", 2.0), ("sleep", 0.15),
+            (gp.STEM_CYCLER_INSTANCE + "/tag", 1.0), ("sleep", 0.25),
+        ])
+
+    def test_park_cycler_for_existing_snapshot_uses_its_tag_without_rereading(self):
+        events = []
+        originals = (gp._read_rehearsal_live, gp._modui_param_set, gp.time.sleep)
+        gp._read_rehearsal_live = lambda base, settle=0.25: events.append(("read", base))
+        gp._modui_param_set = lambda s, o, port, value: events.append((port, value))
+        gp.time.sleep = lambda seconds: events.append(("sleep", seconds))
+        try:
+            gp._park_cycler_for_snapshot("http://test", "sender", "observer", tag=9.0)
+        finally:
+            gp._read_rehearsal_live, gp._modui_param_set, gp.time.sleep = originals
+        self.assertEqual(events, [
+            (gp.STEM_CYCLER_INSTANCE + "/tag", 10.0), ("sleep", 0.15),
+            (gp.STEM_CYCLER_INSTANCE + "/tag", 9.0), ("sleep", 0.25),
+        ])
+
+    def test_park_cycler_without_a_live_tag_sends_nothing(self):
+        events = []
+        originals = (gp._read_rehearsal_live, gp._modui_param_set, gp.time.sleep)
+        gp._read_rehearsal_live = lambda base, settle=0.25: (
+            events.append(("read", base)) or {"cycler": {"ports": {}}})
+        gp._modui_param_set = lambda s, o, port, value: events.append((port, value))
+        gp.time.sleep = lambda seconds: events.append(("sleep", seconds))
+        try:
+            gp._park_cycler_for_snapshot("http://test", "sender", "observer")
+        finally:
+            gp._read_rehearsal_live, gp._modui_param_set, gp.time.sleep = originals
+        self.assertEqual(events, [("read", "http://test")])
 
 
 class StemCyclerInstallTests(unittest.TestCase):

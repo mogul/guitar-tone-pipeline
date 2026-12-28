@@ -8,7 +8,7 @@ The full, step-by-step instructions are in [`RUNBOOK.md`](RUNBOOK.md) at the rep
 
 | Path | What it is |
 | --- | --- |
-| `guitar_pipeline.py` | Python 3 standard-library helper (version 0.31.0). Commands: `lookup`, `search`, `add`, `split`, `sections` (local table, shared Google Sheet map, or StemDeck read-back), `backing`, `rehearsal`, `deploy`, `desktop`, `youtube`, `practice`, `section` and `sync`. |
+| `guitar_pipeline.py` | Python 3 standard-library helper (version 0.32.0). Commands: `lookup`, `search`, `add`, `split`, `sections` (local table, shared Google Sheet map, or StemDeck read-back), `backing`, `rehearsal`, `deploy`, `desktop`, `youtube`, `practice`, `section` and `sync`. `sync` also runs any missing or stale backing, `Practice Backing` and `Rehearsal Backing` deployment stages for synced songs. |
 | `pistomp_backup.py` | Backs up the Pi-Stomp's custom boards, user files and banks over HTTP, with no SSH needed. |
 | `RUNBOOK.md` | The complete runbook: what to install, per-song steps, the one-command YouTube import, Pi-Stomp setup and update, the Rehearsal Backing board, mod-host patching, the MOD Desktop practice stage, backup and restore, and limits. |
 | `stem-cycler.lv2/` | Source for the Stem Cycler LV2 plugin (1.4.0, with per-snapshot pre-roll, separate click/stem run and seek outputs and a click loop-point CV output) used by the Rehearsal Backing board. |
