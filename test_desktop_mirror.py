@@ -326,7 +326,12 @@ def _make_song(root, rehearsal=True):
     song_dir = os.path.join(root, "songs", SONG)
     nam = os.path.join(song_dir, "tone", "Green Day - When I Come Around (Tone3000 96546 807422).nam")
     backing = os.path.join(song_dir, "backing", "Green Day - When I Come Around - backing (no guitar).flac")
-    _write(nam, b"NAM capture fixture\n", binary=True)
+    _write(nam, json.dumps({
+        "version": "0.7.0", "architecture": "SlimmableContainer", "sample_rate": 48000,
+        "metadata": {"name": "Marshall SLP1959 DOOKIE/CRUNCH MOD", "gain": 0.786798,
+                     "loudness": -14.502982, "gear_type": "amp_cab", "t3k_gear": "amp-cab"},
+        "config": {"submodels": []},
+    }))
     _write(backing, b"fLaC backing fixture\n", binary=True)
     state = {
         "version": 3,
@@ -523,6 +528,8 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
     def test_mirror_stages_board_files_and_state_without_running_desktop(self):
         record = gp._mirror_rehearsal_to_desktop(self.args, self.song_dir, SONG, self.state)
         self.assertEqual(record["status"], "mirrored")
+        self.assertEqual(record["nam_capture"]["name"], "Marshall SLP1959 DOOKIE/CRUNCH MOD")
+        self.assertEqual(record["tone_warnings"], [])
         target = os.path.join(self.data, "pedalboards", gp.DESKTOP_REHEARSAL_BUNDLE_NAME)
         self.assertTrue(os.path.isdir(target))
         self.assertEqual(record["bundle"], os.path.normpath(target))
@@ -729,6 +736,9 @@ class PracticeDesktopMirrorTests(unittest.TestCase):
             saved = json.load(fh)
         self.assertEqual(saved["desktop"]["snapshot_name"], "WICA")
         self.assertEqual(saved["desktop"]["snapshot_index"], 1)
+        self.assertEqual(saved["desktop"]["nam_capture"]["name"], "Marshall SLP1959 DOOKIE/CRUNCH MOD")
+        self.assertFalse(saved["desktop"]["nam_capture"]["near_linear"])
+        self.assertEqual(saved["desktop"]["tone_warnings"], [])
         self.assertEqual(saved["desktop_mirror"]["practice"]["status"], "mirrored")
         self.assertFalse(saved["desktop"]["live"]["available"])
 
