@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Look up a song's rig on ToneAdapt, search Tone3000 captures, add a song folder,
-and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.32.0.
+and drive StemDeck, the Pi-Stomp backing workflow and MOD Desktop. Helper version 0.33.0.
 
 Stdlib only so it runs with the Python already on the Windows PC. No account is
 used: ToneAdapt community pages and Tone3000's public capture endpoints answer
@@ -18,17 +18,23 @@ Commands:
                                               Map a measure table or Sheet map onto StemDeck
                                               bar boundaries, or read sections back.
   sync                                        Read the Sheet Cover, import new songs, refresh
-                                              changed section maps and deploy missing Pi-Stomp stages.
+                                              changed section maps and deploy missing Pi-Stomp stages,
+                                              mirroring saved boards to local MOD Desktop.
   backing "<Artist - Title>" [--omit STEM ...] [--format flac|mp3]
                                               Export a no-guitar backing track.
   deploy "<Artist - Title>" [--nam FILE] [--backing FILE]
-                                              Upload files and create or update the Pi-Stomp snapshot.
+                                              Upload files, create or update the Pi-Stomp snapshot,
+                                              and mirror the Practice Backing snapshot to MOD Desktop
+                                              when its supported plugins and folders are present.
   section "<Artist - Title>" <A> [<B>] [--sections sections.json]
                                               Jump to section A, or A/B loop from A through B,
                                               using Audio File Plus seek/loop_start/loop_end.
   desktop "<Artist - Title>" [--nam FILE] [--backing FILE] [--bundle-source PATH]
                                               Stage the song's NAM model and backing and copy the
                                               Practice Backing board for MOD Desktop.
+  desktop-rehearsal "<Artist - Title>" [--rehearsal-bundle-source PATH]
+                                              Mirror the Rehearsal Backing board to MOD Desktop with
+                                              the plugins and folders its install supports.
   practice "<Artist - Title>" [--audio FILE | --url URL] [--skip-sections]
                                               Run split, sections, backing and deploy in order.
   youtube <url> "<Artist - Title>" [--browser BROWSER[:PROFILE]] [--cookies FILE]
@@ -38,7 +44,8 @@ Commands:
   rehearsal "<Artist - Title>" [--section NAME ...] [--sections FILE]
                                               Build and deploy the Rehearsal Backing board with four
                                               Audio File Plus players, the Stem Cycler and the Stem
-                                              Announcer; --rollback restores the previous current board.
+                                              Announcer, then mirror the supported parts to MOD Desktop;
+                                              --rollback restores the previous current board.
   All workflow stages accept --dry-run; per-song state lives in practice.json.
 """
 
@@ -384,6 +391,10 @@ BOARD_BUNDLE = "/home/pistomp/data/.pedalboards/Practice_Backing.pedalboard"
 DESKTOP_URL = "http://127.0.0.1:18181"
 DESKTOP_BUNDLE_NAME = "Practice_Backing.pedalboard"
 DESKTOP_DEFAULT_DIR = os.path.join(os.environ.get("ProgramFiles") or r"C:\Program Files", "MOD Desktop")
+REHEARSAL_BUNDLE = "/home/pistomp/data/.pedalboards/Rehearsal_Backin.pedalboard"
+REHEARSAL_BUNDLE_NAME = "Rehearsal_Backin.pedalboard"
+DESKTOP_REHEARSAL_BUNDLE_NAME = "Rehearsal_Backing.pedalboard"
+DESKTOP_REHEARSAL_TTL_NAME = "Rehearsal_Backing.ttl"
 NAM_INSTANCE = "/graph/nam"
 NAM_URI = "http://github.com/mikeoliphant/neural-amp-modeler-lv2"
 NAM_MODEL_PARAM = NAM_URI + "#model"
@@ -412,6 +423,7 @@ REHEARSAL_PLAYERS = (
     ("vocals", "/graph/vocals"),
     ("click", "/graph/click"),
 )
+REHEARSAL_PLAYER_NAMES = tuple(name for name, _instance in REHEARSAL_PLAYERS)
 REHEARSAL_CV_MAPS = (
     ("run", "Run", "/graph/click", "enabled", 0.0, 1.0, 0.0),
     ("run", "Run", ANNOUNCER_INSTANCE, "run", 0.0, 1.0, 0.0),
@@ -3785,8 +3797,34 @@ def _documents_dir():
     return os.path.join(os.path.expanduser("~"), "Documents")
 
 
+def _desktop_install_dir(args):
+    return os.path.normpath(
+        getattr(args, "mod_desktop_dir", None) or os.environ.get("MOD_DESKTOP_DIR") or DESKTOP_DEFAULT_DIR)
+
+
+def _desktop_data_dir():
+    env = os.environ.get("MOD_DATA_DIR")
+    if env:
+        return os.path.normpath(env)
+    candidates = [os.path.join(_documents_dir(), "MOD Desktop")]
+    for key in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial"):
+        root = os.environ.get(key)
+        if root:
+            candidates.append(os.path.join(root, "Documents", "MOD Desktop"))
+    candidates.append(os.path.join(os.path.expanduser("~"), "Documents", "MOD Desktop"))
+    seen = set()
+    for candidate in candidates:
+        norm = os.path.normpath(candidate)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if os.path.isdir(norm):
+            return norm
+    return os.path.normpath(candidates[0])
+
+
 def _desktop_paths(args):
-    data_dir = os.environ.get("MOD_DATA_DIR") or os.path.join(_documents_dir(), "MOD Desktop")
+    data_dir = getattr(args, "mod_data_dir", None) or _desktop_data_dir()
     user_files = (getattr(args, "user_files", None) or os.environ.get("MOD_USER_FILES_DIR")
                   or os.path.join(data_dir, "user-files"))
     pedalboards = (getattr(args, "pedalboards_dir", None) or os.environ.get("MOD_USER_PEDALBOARDS_DIR")
@@ -3796,6 +3834,69 @@ def _desktop_paths(args):
         "user_files": os.path.normpath(user_files),
         "pedalboards": os.path.normpath(pedalboards),
     }
+
+
+def _desktop_plugin_uris(mod_desktop_dir):
+    """Return the LV2 plugin URIs the installed MOD Desktop exposes."""
+    plugins_dir = os.path.join(mod_desktop_dir, "plugins")
+    uris = set()
+    if not os.path.isdir(plugins_dir):
+        return uris
+    for name in sorted(os.listdir(plugins_dir)):
+        if not name.endswith(".lv2"):
+            continue
+        manifest = os.path.join(plugins_dir, name, "manifest.ttl")
+        if not os.path.isfile(manifest):
+            continue
+        try:
+            with open(manifest, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        for subject in re.findall(r"<([^<>\s]+)>", text):
+            if subject.startswith(("http://", "https://", "urn:")):
+                uris.add(subject)
+    return uris
+
+
+def _desktop_capabilities(args):
+    install_dir = _desktop_install_dir(args)
+    paths = _desktop_paths(args)
+    info = {
+        "available": False,
+        "mod_desktop_dir": install_dir,
+        "paths": paths,
+        "uris": set(),
+        "nam_ttl": None,
+        "reason": None,
+    }
+    if not os.path.isdir(install_dir):
+        info["reason"] = "MOD Desktop install folder not found at %s" % install_dir
+        return info
+    try:
+        info["nam_ttl"] = _check_desktop_nam_ttl(install_dir)
+    except PipelineError as e:
+        info["reason"] = str(e)
+        return info
+    uris = _desktop_plugin_uris(install_dir)
+    info["uris"] = uris
+    if NAM_URI not in uris:
+        info["reason"] = "MOD Desktop at %s has no Neural Amp Modeler plugin" % install_dir
+        return info
+    if AUDIOFILE_URI not in uris and AUDIOFILE_PLUS_URI not in uris:
+        info["reason"] = "MOD Desktop at %s has no Audio File plugin" % install_dir
+        return info
+    if not os.path.isdir(paths["data_dir"]):
+        info["reason"] = "MOD Desktop data folder not found at %s" % paths["data_dir"]
+        return info
+    if not os.path.isdir(paths["user_files"]) and not os.path.isdir(os.path.dirname(paths["user_files"])):
+        info["reason"] = "MOD Desktop user-files folder not found at %s" % paths["user_files"]
+        return info
+    if not os.path.isdir(paths["pedalboards"]) and not os.path.isdir(os.path.dirname(paths["pedalboards"])):
+        info["reason"] = "MOD Desktop pedalboards folder not found at %s" % paths["pedalboards"]
+        return info
+    info["available"] = True
+    return info
 
 
 def _check_desktop_nam_ttl(mod_desktop_dir):
@@ -3825,14 +3926,21 @@ def _safe_rel_name(name):
     return "/".join(parts)
 
 
-def _bundle_member_rel(name):
+def _bundle_member_rel(name, bundle_names=DESKTOP_BUNDLE_NAME):
     clean = _safe_rel_name(name)
     if not clean:
         return None
+    if isinstance(bundle_names, str):
+        bundle_names = (bundle_names,)
     parts = clean.split("/")
-    try:
-        idx = parts.index(DESKTOP_BUNDLE_NAME)
-    except ValueError:
+    idx = None
+    for bundle_name in bundle_names:
+        try:
+            idx = parts.index(bundle_name)
+        except ValueError:
+            continue
+        break
+    if idx is None:
         return None
     rel_parts = parts[idx + 1:]
     if not rel_parts:
@@ -3840,16 +3948,19 @@ def _bundle_member_rel(name):
     return "/".join(rel_parts)
 
 
-def _extract_bundle_archive(archive, dest_dir):
+def _extract_bundle_archive(archive, dest_dir, bundle_names=DESKTOP_BUNDLE_NAME, skip_suffixes=()):
     os.makedirs(dest_dir, exist_ok=True)
+    if isinstance(bundle_names, str):
+        bundle_names = (bundle_names,)
+    skip_suffixes = tuple(suffix.lower() for suffix in skip_suffixes)
     count = 0
     if archive.lower().endswith(".zip"):
         with zipfile.ZipFile(archive) as zf:
             for info in zf.infolist():
                 if info.is_dir():
                     continue
-                rel = _bundle_member_rel(info.filename)
-                if not rel:
+                rel = _bundle_member_rel(info.filename, bundle_names)
+                if not rel or (skip_suffixes and rel.lower().endswith(skip_suffixes)):
                     continue
                 target = os.path.join(dest_dir, *rel.split("/"))
                 os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -3863,8 +3974,8 @@ def _extract_bundle_archive(archive, dest_dir):
                     continue
                 if not member.isfile():
                     raise PipelineError("unsupported member in bundle archive: %r" % member.name)
-                rel = _bundle_member_rel(member.name)
-                if not rel:
+                rel = _bundle_member_rel(member.name, bundle_names)
+                if not rel or (skip_suffixes and rel.lower().endswith(skip_suffixes)):
                     continue
                 target = os.path.join(dest_dir, *rel.split("/"))
                 os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -3873,7 +3984,8 @@ def _extract_bundle_archive(archive, dest_dir):
                     shutil.copyfileobj(src, out)
                 count += 1
     if count == 0 or not os.path.isfile(os.path.join(dest_dir, "snapshots.json")):
-        raise PipelineError("archive %s has no %s bundle with snapshots.json" % (archive, DESKTOP_BUNDLE_NAME))
+        raise PipelineError("archive %s has no %s bundle with snapshots.json" % (
+            archive, " or ".join(bundle_names)))
 
 
 def _load_desktop_bundle_source(args, temp_root):
@@ -3897,7 +4009,9 @@ def _load_desktop_bundle_source(args, temp_root):
                     return src, cand
             raise PipelineError("no %s bundle with snapshots.json found in %s" % (DESKTOP_BUNDLE_NAME, src))
         bundle_dir = os.path.join(temp_root, "bundle")
-        _extract_bundle_archive(src, bundle_dir)
+        _extract_bundle_archive(
+            src, bundle_dir,
+            skip_suffixes=(".flac", ".wav", ".mp3", ".ogg", ".nam", ".aif", ".aiff"))
         return src, bundle_dir
 
     base, _, _ = _pistomp_hosts(args)
@@ -3913,7 +4027,66 @@ def _load_desktop_bundle_source(args, temp_root):
     with open(archive, "wb") as fh:
         fh.write(data)
     bundle_dir = os.path.join(temp_root, "bundle")
-    _extract_bundle_archive(archive, bundle_dir)
+    _extract_bundle_archive(
+        archive, bundle_dir,
+        skip_suffixes=(".flac", ".wav", ".mp3", ".ogg", ".nam", ".aif", ".aiff"))
+    return url, bundle_dir
+
+
+def _find_local_bundle_source(source, bundle_names):
+    src = os.path.abspath(os.path.expanduser(source))
+    if not os.path.exists(src):
+        raise PipelineError("bundle source not found: %s" % src)
+    if not os.path.isdir(src):
+        return src, None
+    candidates = []
+    if os.path.basename(src.rstrip("\\/")) in bundle_names:
+        candidates.append(src)
+    for bundle_name in bundle_names:
+        candidates += [
+            os.path.join(src, "data", ".pedalboards", bundle_name),
+            os.path.join(src, ".pedalboards", bundle_name),
+            os.path.join(src, bundle_name),
+        ]
+    candidates.append(src)
+    for candidate in candidates:
+        if os.path.isdir(candidate) and os.path.isfile(os.path.join(candidate, "snapshots.json")):
+            return src, candidate
+    raise PipelineError("no %s bundle with snapshots.json found in %s" % (
+        " or ".join(bundle_names), src))
+
+
+def _load_desktop_rehearsal_source(args, temp_root):
+    names = (REHEARSAL_BUNDLE_NAME, DESKTOP_REHEARSAL_BUNDLE_NAME)
+    source = getattr(args, "rehearsal_bundle_source", None)
+    if source:
+        src, bundle_dir = _find_local_bundle_source(source, names)
+        if bundle_dir is not None:
+            return src, bundle_dir
+        bundle_dir = os.path.join(temp_root, "rehearsal-bundle")
+        _extract_bundle_archive(
+            src, bundle_dir, names,
+            skip_suffixes=(".flac", ".wav", ".mp3", ".ogg", ".nam", ".aif", ".aiff"))
+        return src, bundle_dir
+    base, _, _ = _pistomp_hosts(args)
+    bundle_path = getattr(args, "rehearsal_bundle", None) or REHEARSAL_BUNDLE
+    url = base + "/pedalboard/pack_bundle/?bundlepath=" + urllib.parse.quote(bundle_path, safe="/")
+    opener = _opener()
+    try:
+        status, _, data = _request(opener, "GET", url, timeout=300)
+    except PipelineError as e:
+        raise PipelineError(
+            "could not read %s from the Pi-Stomp (%s); pass --rehearsal-bundle-source with a local backup or bundle"
+            % (bundle_path, e))
+    if status != 200:
+        raise PipelineError("Pi-Stomp pack_bundle for %s failed: HTTP %s" % (bundle_path, status))
+    archive = os.path.join(temp_root, "rehearsal-source.tar.gz")
+    with open(archive, "wb") as fh:
+        fh.write(data)
+    bundle_dir = os.path.join(temp_root, "rehearsal-bundle")
+    _extract_bundle_archive(
+        archive, bundle_dir, names,
+        skip_suffixes=(".flac", ".wav", ".mp3", ".ogg", ".nam", ".aif", ".aiff"))
     return url, bundle_dir
 
 
@@ -4055,10 +4228,60 @@ def _bundle_is_unchanged(files, target_dir):
     return all(existing[rel] == data for rel, data in files.items())
 
 
+def _write_desktop_bundle_in_place(files, target_dir):
+    existing = _read_bundle_tree(target_dir) if os.path.isdir(target_dir) else {}
+    temps = []
+    try:
+        for rel in sorted(files):
+            full = os.path.join(target_dir, *rel.split("/"))
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            tmp = "%s.tmp-%d-%s" % (full, os.getpid(), uuid.uuid4().hex[:8])
+            temps.append(tmp)
+            with open(tmp, "wb") as fh:
+                fh.write(files[rel])
+            os.replace(tmp, full)
+        for rel in sorted(existing):
+            if rel in files:
+                continue
+            full = os.path.join(target_dir, *rel.split("/"))
+            if os.path.isfile(full):
+                try:
+                    os.remove(full)
+                except OSError:
+                    pass
+    except Exception:
+        for rel, data in existing.items():
+            try:
+                full = os.path.join(target_dir, *rel.split("/"))
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                with open(full, "wb") as fh:
+                    fh.write(data)
+            except OSError:
+                pass
+        for rel in files:
+            if rel in existing:
+                continue
+            try:
+                full = os.path.join(target_dir, *rel.split("/"))
+                if os.path.isfile(full):
+                    os.remove(full)
+            except OSError:
+                pass
+        raise
+    finally:
+        for tmp in temps:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+
 def _write_desktop_bundle(files, target_dir):
     parent = os.path.dirname(target_dir)
     os.makedirs(parent, exist_ok=True)
-    tmpdir = os.path.join(parent, ".%s.tmp-%d-%s" % (DESKTOP_BUNDLE_NAME, os.getpid(), uuid.uuid4().hex[:8]))
+    bundle_label = os.path.basename(target_dir.rstrip("\\/"))
+    tmpdir = os.path.join(parent, ".%s.tmp-%d-%s" % (bundle_label, os.getpid(), uuid.uuid4().hex[:8]))
     os.makedirs(tmpdir)
     backup = None
     try:
@@ -4068,8 +4291,17 @@ def _write_desktop_bundle(files, target_dir):
             with open(full, "wb") as fh:
                 fh.write(files[rel])
         if os.path.exists(target_dir):
-            backup = os.path.join(parent, ".%s.old-%s" % (DESKTOP_BUNDLE_NAME, uuid.uuid4().hex[:8]))
-            os.replace(target_dir, backup)
+            backup = os.path.join(parent, ".%s.old-%s" % (bundle_label, uuid.uuid4().hex[:8]))
+            try:
+                os.replace(target_dir, backup)
+            except OSError:
+                # MOD Desktop keeps its loaded pedalboard folder open on Windows,
+                # which blocks renaming the folder; update its files in place instead.
+                if not os.path.isdir(target_dir):
+                    raise
+                _write_desktop_bundle_in_place(files, target_dir)
+                shutil.rmtree(tmpdir, ignore_errors=True)
+                return
         try:
             os.replace(tmpdir, target_dir)
         except Exception:
@@ -4233,8 +4465,19 @@ def _desktop_find_board(boards, target_bundle):
     want = os.path.normcase(os.path.normpath(target_bundle))
     for board in boards:
         bundle = (board.get("bundle") or "").rstrip("\\/")
-        if board.get("title") == BOARD_TITLE or os.path.normcase(os.path.normpath(bundle)) == want:
+        if bundle and os.path.normcase(os.path.normpath(bundle)) == want:
             return board
+    name = os.path.basename(os.path.normpath(target_bundle))
+    if name == DESKTOP_BUNDLE_NAME:
+        title = BOARD_TITLE
+    elif name == DESKTOP_REHEARSAL_BUNDLE_NAME:
+        title = REHEARSAL_BOARD_TITLE
+    else:
+        title = None
+    if title:
+        for board in boards:
+            if board.get("title") == title:
+                return board
     return None
 
 
@@ -4408,8 +4651,214 @@ def _verify_desktop_live(desktop_url, pedalboards_dir, target_bundle, song_title
     }
 
 
+def _verify_desktop_rehearsal_live(desktop_url, pedalboards_dir, target_bundle,
+                                   nam_target, rehearsal_state, paths):
+    entries = _rehearsal_set_entries(rehearsal_state)
+    expected_names = [entry["snapshot_name"] for entry in entries]
+    opener = _opener()
+    try:
+        boards = _json_request(opener, "GET", desktop_url + "/pedalboard/list", timeout=4)
+    except PipelineError as e:
+        return {"available": False, "reason": str(e)}
+    board = _desktop_find_board(boards, target_bundle)
+    if not board:
+        try:
+            _desktop_refresh_board_list(desktop_url, pedalboards_dir, opener)
+        except Exception as e:
+            raise PipelineError("could not refresh MOD Desktop board list: %s" % e)
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            time.sleep(0.4)
+            boards = _json_request(opener, "GET", desktop_url + "/pedalboard/list", timeout=4)
+            board = _desktop_find_board(boards, target_bundle)
+            if board:
+                break
+    if not board:
+        raise PipelineError(
+            "MOD Desktop at %s did not list %r after staging %s (list: %s)" % (
+                desktop_url, REHEARSAL_BOARD_TITLE, target_bundle,
+                [b.get("title") for b in boards]))
+    if board.get("broken"):
+        raise PipelineError("MOD Desktop lists %r as broken (bundle %s)" % (
+            REHEARSAL_BOARD_TITLE, board.get("bundle")))
+    _load_desktop_board(desktop_url, target_bundle, opener)
+    snapshots = None
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        snapshots = _json_request(opener, "GET", desktop_url + "/snapshot/list", timeout=10)
+        if isinstance(snapshots, dict) and all(name in snapshots.values() for name in expected_names):
+            break
+        time.sleep(0.4)
+    else:
+        raise PipelineError("MOD Desktop snapshot list after loading %r is %r" % (
+            REHEARSAL_BOARD_TITLE, snapshots))
+    snap_by_name = {value: int(key) for key, value in snapshots.items()}
+    missing = [name for name in expected_names if name not in snap_by_name]
+    if missing:
+        raise PipelineError("MOD Desktop has no snapshot(s) %s: %r" % (
+            ", ".join(repr(name) for name in missing), snapshots))
+    host, port = _desktop_host_port(desktop_url)
+
+    def same_path(left, right):
+        return os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(right))
+
+    def check_snapshot(entry, before_paths=None, require_echo=False):
+        snapshot_name = entry["snapshot_name"]
+        snapshot_index = snap_by_name[snapshot_name]
+        files = entry.get("files") or {}
+        expected_paths = {"/graph/nam": os.path.normpath(nam_target)}
+        for role in REHEARSAL_PLAYER_NAMES:
+            info = files.get(role) or {}
+            filename = info.get("file") or os.path.basename(info.get("path") or "")
+            expected_paths["/graph/" + role] = os.path.normpath(
+                os.path.join(paths["user_files"], AUDIO_FOLDER, filename))
+        changed = [instance for instance, expected in expected_paths.items()
+                   if before_paths is None or not same_path(before_paths.get(instance, ""), expected)]
+        ws = _WebSocket(host, port)
+        echoes = {}
+        try:
+            time.sleep(0.5)
+            start = len(ws.messages)
+            loaded = _json_request(
+                opener, "GET", desktop_url + "/snapshot/load?id=%d" % snapshot_index, timeout=30)
+            deadline = time.time() + 15
+            while time.time() < deadline:
+                for msg in ws.messages[start:]:
+                    parsed = _parse_patch_message(msg)
+                    if not parsed or parsed["writable"] != "1":
+                        continue
+                    instance = parsed["instance"]
+                    if instance in expected_paths and parsed["value"].strip():
+                        if instance not in echoes:
+                            echoes[instance] = msg
+                if before_paths is None:
+                    if len(echoes) >= len(expected_paths):
+                        break
+                elif all(instance in echoes for instance in changed):
+                    if changed or echoes:
+                        break
+                time.sleep(0.1)
+        finally:
+            ws.close()
+        if loaded is False:
+            raise PipelineError("MOD Desktop refused snapshot/load for %r (id %d)" % (
+                snapshot_name, snapshot_index))
+        if before_paths is not None:
+            missing_changed = [instance for instance in changed if instance not in echoes]
+            if missing_changed:
+                raise PipelineError("loading snapshot %r gave no patch_set echo for changed %s" % (
+                    snapshot_name, ", ".join(missing_changed)))
+        elif require_echo and not echoes:
+            raise PipelineError("loading snapshot %r gave no patch_set echo" % snapshot_name)
+        for instance, msg in echoes.items():
+            parsed = _parse_patch_message(msg)
+            if parsed and not same_path(parsed["value"].strip(), expected_paths[instance]):
+                raise PipelineError("snapshot %r %s echoed %r, expected %r" % (
+                    snapshot_name, instance, parsed["value"].strip(), expected_paths[instance]))
+        deadline = time.time() + 12
+        outputs = {}
+        while time.time() < deadline:
+            ws2 = _WebSocket(host, port)
+            try:
+                time.sleep(0.8)
+                messages = list(ws2.messages)
+            finally:
+                ws2.close()
+            for msg in messages:
+                out = _parse_output_message(msg)
+                if out and out[0].startswith("/graph/"):
+                    outputs.setdefault(out[0], {})[out[1]] = out[2]
+            if all(outputs.get("/graph/" + role, {}).get("length", 0) > 0
+                   and outputs.get("/graph/" + role, {}).get("num_channels", 0) > 0
+                   for role in REHEARSAL_PLAYER_NAMES):
+                break
+            time.sleep(0.3)
+        audio = {}
+        for role in REHEARSAL_PLAYER_NAMES:
+            values = outputs.get("/graph/" + role, {})
+            length = float(values.get("length", 0.0))
+            channels = int(round(float(values.get("num_channels", 0.0))))
+            if length <= 0 or channels <= 0:
+                raise PipelineError(
+                    "loading snapshot %r gave Audio File %s length %s and num_channels %s" % (
+                        snapshot_name, role, length, channels))
+            audio[role] = {"length": round(length, 3), "channels": channels}
+        return {
+            "snapshot_name": snapshot_name,
+            "snapshot_index": snapshot_index,
+            "snapshot_load": True,
+            "changed": changed,
+            "patch_echoes": {name: echoes[name] for name in sorted(echoes)},
+            "audio": audio,
+            "paths": expected_paths,
+        }
+
+    checks = []
+    whole = next((entry for entry in entries if entry.get("kind") == "whole"
+                  or entry.get("key") == "whole"), entries[0])
+    whole_index = snap_by_name[whole["snapshot_name"]]
+    other_index = next((index for index in sorted(snap_by_name.values()) if index != whole_index), None)
+    if other_index is not None:
+        _json_request(opener, "GET", desktop_url + "/snapshot/load?id=%d" % other_index, timeout=30)
+        time.sleep(0.5)
+    whole_check = check_snapshot(whole, require_echo=other_index is not None)
+    checks.append(whole_check)
+    section = next((entry for entry in entries if entry is not whole and entry.get("kind") == "section"), None)
+    if section is not None:
+        checks.append(check_snapshot(section, before_paths=whole_check["paths"]))
+    for check in checks:
+        check.pop("paths", None)
+    return {
+        "available": True,
+        "url": desktop_url,
+        "board_title": board.get("title"),
+        "board_broken": bool(board.get("broken")),
+        "board_bundle": board.get("bundle"),
+        "snapshot_names": expected_names,
+        "checks": checks,
+        "nam_target": os.path.normpath(nam_target),
+    }
+
+
 PLUS_ONLY_AUDIO_PORTS = ("quad_channels", "seek", "loop_start", "loop_end",
                           "keep_loop_on_track", "view_start", "view_end", "lv2_cv_out_1")
+
+
+def _ttl_split(text):
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+    return [chunk for chunk in re.split(r"\n\s*\n", normalized) if chunk.strip()]
+
+
+def _ttl_chunk_subject(chunk):
+    stripped = chunk.lstrip()
+    if stripped.startswith("@"):
+        return None
+    match = re.match(r"(<[^>]*>|_:[A-Za-z0-9_.-]+)", stripped)
+    return match.group(1) if match else None
+
+
+def _ttl_filter_port_list(block, instance, drop_ports):
+    drop = {"<%s/%s>" % (instance, port) for port in drop_ports}
+
+    def keep_ports(match):
+        items = re.findall(r"<[^>]+>", match.group(0))
+        kept = [item for item in items if item not in drop]
+        return "lv2:port " + " ,\n             ".join(kept) + " ;"
+
+    return re.sub(r"lv2:port\s+(?:<[^>]+>\s*(?:,\s*)?)+;", keep_ports, block, count=1)
+
+
+def _ttl_filter_item_list(block, prop, predicate):
+    pattern = re.compile(
+        r"(%s\s+)((?:<[^>]+>|_:[A-Za-z0-9_.-]+)(?:\s*,\s*(?:<[^>]+>|_:[A-Za-z0-9_.-]+))*)(\s*;)"
+        % re.escape(prop))
+
+    def repl(match):
+        items = re.findall(r"<[^>]+>|_:[A-Za-z0-9_.-]+", match.group(2))
+        kept = [item for item in items if predicate(item)]
+        return match.group(1) + " ,\n                ".join(kept) + " ;"
+
+    return pattern.sub(repl, block, count=1)
 
 
 def _desktop_source_files_for_stock(source_files):
@@ -4418,43 +4867,568 @@ def _desktop_source_files_for_stock(source_files):
     if not any(name.endswith((".ttl", ".json")) and plus_bytes in data
                for name, data in source_files.items()):
         return source_files, False
-    paths = {"<audiofile/%s>" % port for port in PLUS_ONLY_AUDIO_PORTS}
     out = {}
     for name, data in source_files.items():
         if name.endswith(".ttl"):
             text = data.decode("utf-8", "replace")
             if AUDIOFILE_PLUS_URI in text:
+                text = text.replace("\r\n", "\n").replace("\r", "\n")
+                plus_instances = set()
+                for chunk in _ttl_split(text):
+                    subject = _ttl_chunk_subject(chunk)
+                    proto = re.search(r"lv2:prototype\s+<([^>]+)>", chunk)
+                    if (subject and subject.startswith("<") and subject.endswith(">")
+                            and "/" not in subject[1:-1] and proto
+                            and proto.group(1) == AUDIOFILE_PLUS_URI):
+                        plus_instances.add(subject[1:-1])
                 text = text.replace(AUDIOFILE_PLUS_URI, AUDIOFILE_URI)
-
-                def keep_ports(match):
-                    items = re.findall(r"<audiofile/[^>]+>", match.group(0))
-                    kept = [item for item in items if item not in paths]
-                    return "lv2:port " + " ,\n             ".join(kept) + " ;"
-
-                text = re.sub(r"lv2:port\s+(?:<audiofile/[^>]+>\s*(?:,\s*)?)+;", keep_ports, text)
-                blocks = text.split("\n\n")
-                blocks = [block for block in blocks
-                          if block.strip().split("\n", 1)[0].strip() not in paths]
-                text = "\n\n".join(blocks)
-                data = text.encode("utf-8")
+                chunks = []
+                for chunk in _ttl_split(text):
+                    subject = _ttl_chunk_subject(chunk)
+                    if subject and subject.startswith("<") and subject.endswith(">"):
+                        inner = subject[1:-1]
+                        if "/" in inner:
+                            inst, sym = inner.split("/", 1)
+                            if inst in plus_instances and sym in PLUS_ONLY_AUDIO_PORTS:
+                                continue
+                        elif inner in plus_instances:
+                            chunk = _ttl_filter_port_list(chunk, inner, PLUS_ONLY_AUDIO_PORTS)
+                    chunks.append(chunk)
+                data = ("\n\n".join(chunks) + "\n").encode("utf-8")
         elif name == "snapshots.json":
             doc = json.loads(data.decode("utf-8"))
             for snap in doc.get("snapshots") or []:
-                audio = ((snap.get("data") or {}).get("audiofile") or {})
-                ports = audio.get("ports")
-                if isinstance(ports, dict):
-                    for port in PLUS_ONLY_AUDIO_PORTS:
-                        ports.pop(port, None)
+                for plugin in (snap.get("data") or {}).values():
+                    if not isinstance(plugin, dict):
+                        continue
+                    if AUDIOFILE_PATH_PARAM not in (plugin.get("parameters") or {}):
+                        continue
+                    ports = plugin.get("ports")
+                    if isinstance(ports, dict):
+                        for port in PLUS_ONLY_AUDIO_PORTS:
+                            ports.pop(port, None)
             data = (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
         out[name] = data
     return out, True
+
+
+def _rehearsal_set_entries(rehearsal_state):
+    if not isinstance(rehearsal_state, dict):
+        return []
+    sets = rehearsal_state.get("sets")
+    if not isinstance(sets, dict):
+        return []
+    entries = [entry for entry in sets.values()
+               if isinstance(entry, dict) and entry.get("snapshot_name")]
+    whole = [entry for entry in entries if entry.get("key") == "whole" or entry.get("kind") == "whole"]
+    rest = [entry for entry in entries if entry not in whole]
+    return whole + rest
+
+
+def _desktop_rehearsal_snapshot_data(entry, nam_target, nam_levels, user_files, player_plugins=None):
+    player_plugins = player_plugins or {}
+    data = {
+        "nam": {
+            "bypassed": False,
+            "parameters": {NAM_MODEL_PARAM: [os.path.normpath(nam_target), "p"]},
+            "ports": {
+                "input_level": float(nam_levels.get("input_level", 0.0)),
+                "output_level": float(nam_levels.get("output_level", 0.0)),
+                "quality_scale": 1.0,
+            },
+            "preset": "",
+            "bpm": 120.0,
+            "bpb": 4.0,
+        }
+    }
+    files = entry.get("files") or {}
+    for role in REHEARSAL_PLAYER_NAMES:
+        info = files.get(role) or {}
+        filename = info.get("file") or os.path.basename(info.get("path") or "")
+        if not filename:
+            raise PipelineError("rehearsal set %r has no %s file" % (entry.get("key"), role))
+        target = os.path.normpath(os.path.join(user_files, AUDIO_FOLDER, filename))
+        ports = {
+            "lv2_freewheel": 0.0,
+            "loop_mode": 1.0,
+            "host_sync": 0.0,
+            "volume": 100.0,
+            "enabled": 0.0,
+        }
+        if player_plugins.get(role) == AUDIOFILE_PLUS_URI:
+            is_click = role == "click"
+            ports.update({
+                "quad_channels": 0.0,
+                "seek": 100.0,
+                "loop_start": float(entry.get(
+                    "click_loop_start_percent" if is_click else "stem_loop_start_percent", 0.0)),
+                "loop_end": float(entry.get(
+                    "click_loop_end_percent" if is_click else "stem_loop_end_percent", 100.0)),
+                "keep_loop_on_track": 0.0,
+                "view_start": 0.0,
+                "view_end": 100.0,
+            })
+        data[role] = {
+            "bypassed": True,
+            "parameters": {AUDIOFILE_PATH_PARAM: [target, "p"]},
+            "ports": ports,
+            "preset": "",
+            "bpm": 120.0,
+            "bpb": 4.0,
+        }
+    return data
+
+
+def _desktop_adapt_rehearsal_bundle(source_files, available_uris, song_title, rehearsal_state,
+                                    user_files, nam_target, nam_levels):
+    """Convert a Pi-Stomp Rehearsal Backing bundle for the plugins MOD Desktop supports."""
+    main_ttl_name = None
+    for name in sorted(source_files):
+        if (not name.endswith(".ttl") or name.endswith("manifest.ttl")
+                or name.endswith("effect.ttl")):
+            continue
+        text = source_files[name].decode("utf-8", "replace")
+        if re.search(r'doap:name\s+"%s"' % re.escape(REHEARSAL_BOARD_TITLE), text):
+            main_ttl_name = name
+            break
+    if main_ttl_name is None:
+        for name in sorted(source_files):
+            if name.endswith(".ttl") and "/" not in name and name != "manifest.ttl":
+                main_ttl_name = name
+                break
+    if main_ttl_name is None:
+        raise PipelineError("Rehearsal Backing source bundle has no main TTL")
+    text = source_files[main_ttl_name].decode("utf-8", "replace")
+    chunks = _ttl_split(text)
+    instance_uris = {}
+    for chunk in chunks:
+        subject = _ttl_chunk_subject(chunk)
+        if not subject or not subject.startswith("<") or not subject.endswith(">"):
+            continue
+        inner = subject[1:-1]
+        if "/" in inner or ":" in inner:
+            continue
+        proto = re.search(r"lv2:prototype\s+<([^>]+)>", chunk)
+        if proto:
+            instance_uris[inner] = proto.group(1)
+    if not instance_uris:
+        raise PipelineError("Rehearsal Backing source TTL has no plugin instances")
+    keep = {}
+    converted = set()
+    removed = set()
+    for inst, uri in instance_uris.items():
+        if uri == AUDIOFILE_PLUS_URI and AUDIOFILE_PLUS_URI not in available_uris and AUDIOFILE_URI in available_uris:
+            keep[inst] = AUDIOFILE_URI
+            converted.add(inst)
+        elif uri in available_uris:
+            keep[inst] = uri
+        else:
+            removed.add(inst)
+    if "nam" not in keep:
+        raise PipelineError("MOD Desktop lacks the Neural Amp Modeler plugin")
+    missing_players = [name for name in REHEARSAL_PLAYER_NAMES if name not in keep]
+    if missing_players:
+        raise PipelineError("MOD Desktop lacks an Audio File plugin for rehearsal player(s): %s" % (
+            ", ".join(missing_players)))
+    ports_by_inst = {}
+    removed_arc_labels = set()
+    new_chunks = []
+    for chunk in chunks:
+        subject = _ttl_chunk_subject(chunk)
+        if subject is None:
+            new_chunks.append(chunk)
+            continue
+        if subject.startswith("_:"):
+            tail = re.search(r"ingen:tail\s+<([^>]+)>", chunk)
+            head = re.search(r"ingen:head\s+<([^>]+)>", chunk)
+            drop = False
+            if tail and head:
+                for endpoint in (tail.group(1), head.group(1)):
+                    root = endpoint.split("/", 1)[0]
+                    if root in removed:
+                        drop = True
+                        break
+                    if "/" in endpoint:
+                        inst, sym = endpoint.split("/", 1)
+                        if inst in converted and sym in PLUS_ONLY_AUDIO_PORTS:
+                            drop = True
+                            break
+            if drop:
+                removed_arc_labels.add(subject)
+                continue
+            new_chunks.append(chunk)
+            continue
+        if not subject.startswith("<") or not subject.endswith(">"):
+            new_chunks.append(chunk)
+            continue
+        inner = subject[1:-1]
+        if inner == "":
+            new_chunks.append(chunk)
+            continue
+        if "/" in inner:
+            inst, sym = inner.split("/", 1)
+            if inst in removed:
+                continue
+            if inst in converted and sym in PLUS_ONLY_AUDIO_PORTS:
+                continue
+            new_chunks.append(chunk)
+            continue
+        if ":" in inner:
+            new_chunks.append(chunk)
+            continue
+        if inner in removed:
+            continue
+        if inner in keep:
+            updated = chunk
+            if inner in converted:
+                updated = updated.replace("<%s>" % AUDIOFILE_PLUS_URI, "<%s>" % AUDIOFILE_URI)
+                updated = _ttl_filter_port_list(updated, inner, PLUS_ONLY_AUDIO_PORTS)
+            ports_by_inst[inner] = set(re.findall(r"<%s/([^>]+)>" % re.escape(inner), updated))
+            new_chunks.append(updated)
+            continue
+        new_chunks.append(chunk)
+    final_chunks = []
+    for chunk in new_chunks:
+        if _ttl_chunk_subject(chunk) == "<>":
+            chunk = _ttl_filter_item_list(
+                chunk, "ingen:block",
+                lambda item: item.startswith("<") and item[1:-1] in keep)
+            chunk = _ttl_filter_item_list(
+                chunk, "ingen:arc",
+                lambda item: item.startswith("_:") and item not in removed_arc_labels)
+        final_chunks.append(chunk)
+    out = {DESKTOP_REHEARSAL_TTL_NAME: ("\n\n".join(final_chunks) + "\n").encode("utf-8")}
+    base_main = os.path.basename(main_ttl_name)
+    manifest_name = "manifest.ttl" if "manifest.ttl" in source_files else None
+    if manifest_name:
+        manifest = source_files[manifest_name].decode("utf-8", "replace")
+        out["manifest.ttl"] = manifest.replace(base_main, DESKTOP_REHEARSAL_TTL_NAME).encode("utf-8")
+    else:
+        out["manifest.ttl"] = (
+            "@prefix ingen: <http://drobilla.net/ns/ingen#> .\n"
+            "@prefix lv2:   <http://lv2plug.in/ns/lv2core#> .\n"
+            "@prefix pedal: <http://moddevices.com/ns/modpedal#> .\n"
+            "@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .\n\n"
+            "<%s>\n    lv2:prototype ingen:GraphPrototype ;\n"
+            "    a lv2:Plugin ,\n        ingen:Graph ,\n        pedal:Pedalboard ;\n"
+            "    rdfs:seeAlso <%s> .\n" % (DESKTOP_REHEARSAL_TTL_NAME, DESKTOP_REHEARSAL_TTL_NAME)
+        ).encode("utf-8")
+    for extra in ("screenshot.png", "thumbnail.png"):
+        if extra in source_files:
+            out[extra] = source_files[extra]
+    for name, data in source_files.items():
+        if name in (main_ttl_name, manifest_name) or name in out:
+            continue
+        if name.startswith("effect-") or "/" in name:
+            continue
+        if name in ("addressings.json", "snapshots.json"):
+            continue
+        if name.endswith((".flac", ".wav", ".mp3", ".ogg", ".nam")):
+            continue
+        out[name] = data
+
+    addr_doc = {}
+    if "addressings.json" in source_files:
+        try:
+            addr_doc = json.loads(source_files["addressings.json"].decode("utf-8"))
+        except ValueError:
+            addr_doc = {}
+    filtered_addr = {}
+    dropped_addr_keys = []
+    for key, item in addr_doc.items():
+        if isinstance(item, list):
+            source_match = re.match(r"^/cv/graph/([^/]+)/", key)
+            if source_match and source_match.group(1) not in keep:
+                dropped_addr_keys.append(key)
+                continue
+            filtered_addr[key] = item
+            continue
+        if not isinstance(item, dict):
+            continue
+        addrs = item.get("addrs") or []
+        source_match = re.match(r"^/cv/graph/([^/]+)/", key)
+        if source_match and source_match.group(1) not in keep:
+            dropped_addr_keys.append(key)
+            continue
+        kept_addrs = []
+        for addr in addrs:
+            if not isinstance(addr, dict):
+                continue
+            inst = str(addr.get("instance") or "").replace("/graph/", "", 1)
+            port = addr.get("port")
+            if inst in keep and (inst not in ports_by_inst or port in ports_by_inst[inst]):
+                kept_addrs.append(addr)
+        if addrs and not kept_addrs:
+            dropped_addr_keys.append(key)
+            continue
+        new_item = dict(item)
+        new_item["addrs"] = kept_addrs
+        filtered_addr[key] = new_item
+    out["addressings.json"] = (json.dumps(filtered_addr, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+    if "snapshots.json" not in source_files:
+        raise PipelineError("Rehearsal Backing source bundle has no snapshots.json")
+    try:
+        snap_doc = json.loads(source_files["snapshots.json"].decode("utf-8"))
+    except ValueError as e:
+        raise PipelineError("Rehearsal Backing source snapshots.json is not valid JSON: %s" % e)
+    snaps = snap_doc.get("snapshots")
+    if not isinstance(snaps, list):
+        raise PipelineError("Rehearsal Backing source snapshots.json has no snapshots list")
+    prefix = USER_FILES.rstrip("/") + "/"
+
+    def rewrite_path(old):
+        if isinstance(old, str) and old.startswith(prefix):
+            rel = old[len(prefix):].lstrip("/")
+            return os.path.normpath(os.path.join(user_files, *rel.split("/")))
+        return old
+
+    adapted_snaps = []
+    for snap in snaps:
+        if not isinstance(snap, dict):
+            continue
+        data = snap.get("data") if isinstance(snap.get("data"), dict) else {}
+        new_data = {}
+        for inst_name, pdata in data.items():
+            if inst_name not in keep or not isinstance(pdata, dict):
+                continue
+            pdata = copy.deepcopy(pdata)
+            params = pdata.get("parameters") if isinstance(pdata.get("parameters"), dict) else {}
+            for uri in (NAM_MODEL_PARAM, AUDIOFILE_PATH_PARAM):
+                entry = params.get(uri)
+                if isinstance(entry, list) and entry:
+                    new_path = rewrite_path(entry[0])
+                    if new_path != entry[0]:
+                        changed = list(entry)
+                        changed[0] = new_path
+                        params[uri] = changed
+            pdata["parameters"] = params
+            if keep[inst_name] == AUDIOFILE_URI:
+                ports = pdata.get("ports") if isinstance(pdata.get("ports"), dict) else {}
+                for port in PLUS_ONLY_AUDIO_PORTS:
+                    ports.pop(port, None)
+                pdata["bypassed"] = True
+                ports["enabled"] = 0.0
+                ports["volume"] = 100.0
+                ports["host_sync"] = 0.0
+                ports["loop_mode"] = 1.0
+                pdata["ports"] = ports
+            new_data[inst_name] = pdata
+        adapted_snaps.append({"name": snap.get("name"), "data": new_data})
+
+    entries = _rehearsal_set_entries(rehearsal_state)
+    expected_names = [entry["snapshot_name"] for entry in entries]
+    legacy_labels = _legacy_song_labels(song_title) - {song_label(song_title)}
+
+    def stale_for_song(name):
+        if not name:
+            return False
+        for label in legacy_labels:
+            old_whole = REHEARSAL_SNAPSHOT_PREFIX + label
+            old_suffix = " - " + REHEARSAL_SNAPSHOT_PREFIX + label
+            if name == old_whole or name.startswith(old_whole + " - ") or name.endswith(old_suffix):
+                return True
+        return False
+
+    kept_snaps = []
+    inserted = False
+    for snap in adapted_snaps:
+        name = snap.get("name")
+        if name == "Default":
+            continue
+        if name in expected_names or stale_for_song(name):
+            if not inserted and name in expected_names:
+                for entry in entries:
+                    kept_snaps.append({
+                        "name": entry["snapshot_name"],
+                        "data": _desktop_rehearsal_snapshot_data(
+                            entry, nam_target, nam_levels, user_files, keep),
+                    })
+                inserted = True
+            continue
+        kept_snaps.append(snap)
+    if not inserted:
+        for entry in entries:
+            kept_snaps.append({
+                "name": entry["snapshot_name"],
+                "data": _desktop_rehearsal_snapshot_data(
+                    entry, nam_target, nam_levels, user_files, keep),
+            })
+    seen_names = set()
+    final_snaps = []
+    for snap in kept_snaps:
+        name = snap.get("name")
+        if name in seen_names:
+            continue
+        seen_names.add(name)
+        final_snaps.append(snap)
+    snap_doc["snapshots"] = final_snaps
+    final_names = [snap.get("name") for snap in final_snaps]
+    if expected_names and expected_names[0] in final_names:
+        snap_doc["current"] = final_names.index(expected_names[0])
+    elif final_snaps:
+        current = snap_doc.get("current")
+        if not isinstance(current, int) or isinstance(current, bool) or not (0 <= current < len(final_snaps)):
+            snap_doc["current"] = 0
+    out["snapshots.json"] = (json.dumps(snap_doc, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    return out, {
+        "main_ttl": DESKTOP_REHEARSAL_TTL_NAME,
+        "kept_instances": sorted(keep),
+        "converted_instances": sorted(converted),
+        "removed_instances": sorted(removed),
+        "snapshot_names": [snap.get("name") for snap in final_snaps],
+        "song_snapshot_names": expected_names,
+        "dropped_addressings": dropped_addr_keys,
+        "plugins": {name: keep[name] for name in sorted(keep)},
+        "ports": {name: sorted(ports_by_inst.get(name) or ()) for name in sorted(keep)},
+    }
+
+
+def _verify_desktop_rehearsal_bundle(bundle_dir, song_title, nam_target, nam_levels,
+                                     rehearsal_state, paths, available_uris):
+    problems = []
+    ttl_name = None
+    ttl_text = None
+    for name in sorted(os.listdir(bundle_dir)):
+        if not name.endswith(".ttl") or name == "manifest.ttl":
+            continue
+        if not os.path.isfile(os.path.join(bundle_dir, name)):
+            continue
+        with open(os.path.join(bundle_dir, name), "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+        if re.search(r'doap:name\s+"%s"' % re.escape(REHEARSAL_BOARD_TITLE), text):
+            ttl_name, ttl_text = name, text
+            break
+    if ttl_text is None:
+        raise PipelineError("staged Rehearsal Backing bundle has no main TTL naming %r" % REHEARSAL_BOARD_TITLE)
+    compact = " ".join(ttl_text.split())
+    for forbidden in (STEM_CYCLER_URI, ANNOUNCER_URI, AUDIOFILE_PLUS_URI):
+        if forbidden not in available_uris and ("<" + forbidden + ">") in ttl_text:
+            problems.append("TTL still names unsupported plugin %s" % forbidden)
+    instance_uris = {}
+    for chunk in _ttl_split(ttl_text):
+        subject = _ttl_chunk_subject(chunk)
+        proto = re.search(r"lv2:prototype\s+<([^>]+)>", chunk)
+        if (subject and subject.startswith("<") and subject.endswith(">")
+                and "/" not in subject[1:-1] and proto):
+            instance_uris[subject[1:-1]] = proto.group(1)
+    if ("<" + NAM_URI + ">") not in ttl_text:
+        problems.append("missing NAM plugin prototype")
+    if ("<" + AUDIOFILE_URI + ">") not in ttl_text and AUDIOFILE_URI in available_uris:
+        problems.append("missing stock Audio File plugin prototype")
+    arcs = [("capture_1", "nam/input"), ("nam/output", "playback_1"),
+            ("nam/output", "playback_2")]
+    for role in REHEARSAL_PLAYER_NAMES:
+        arcs.append((role + "/lv2_audio_out_1", "playback_1"))
+        arcs.append((role + "/lv2_audio_out_2", "playback_2"))
+    for src, dst in arcs:
+        if ("ingen:tail <%s> ; ingen:head <%s> ." % (src, dst)) not in compact:
+            problems.append("missing connection %s -> %s" % (src, dst))
+    for role in REHEARSAL_PLAYER_NAMES:
+        if ("<%s>" % role) not in ttl_text:
+            problems.append("TTL lacks %s plugin block" % role)
+    snapshots_path = os.path.join(bundle_dir, "snapshots.json")
+    if not os.path.isfile(snapshots_path):
+        raise PipelineError("staged Rehearsal Backing bundle has no snapshots.json")
+    with open(snapshots_path, "r", encoding="utf-8") as fh:
+        doc = json.load(fh)
+    snaps = doc.get("snapshots") or []
+    names = [snap.get("name") for snap in snaps]
+    entries = _rehearsal_set_entries(rehearsal_state)
+    expected_names = [entry["snapshot_name"] for entry in entries]
+    if any(name == "Default" for name in names):
+        problems.append("staged snapshots.json still has a Default snapshot")
+    song_positions = []
+    for entry in entries:
+        title = entry["snapshot_name"]
+        matches = [index for index, snap in enumerate(snaps) if snap.get("name") == title]
+        if len(matches) != 1:
+            problems.append("snapshots.json has %d snapshots named %r (expected 1)" % (len(matches), title))
+            continue
+        index = matches[0]
+        song_positions.append(index)
+        data = snaps[index].get("data") or {}
+        for needed in ("nam",) + REHEARSAL_PLAYER_NAMES:
+            if needed not in data:
+                problems.append("snapshot %r lacks plugin data %s" % (title, needed))
+        if "nam" in data:
+            plugin = data["nam"]
+            params = plugin.get("parameters") or {}
+            got = (params.get(NAM_MODEL_PARAM) or [""])[0] if isinstance(params.get(NAM_MODEL_PARAM), list) else params.get(NAM_MODEL_PARAM)
+            if got != os.path.normpath(nam_target):
+                problems.append("snapshot %r NAM path is %r, expected %r" % (title, got, os.path.normpath(nam_target)))
+            ports = plugin.get("ports") or {}
+            for sym in ("input_level", "output_level"):
+                want = float(nam_levels.get(sym, 0.0))
+                got_port = ports.get(sym)
+                if got_port is None or abs(float(got_port) - want) > 0.0005:
+                    problems.append("snapshot %r NAM %s is %r, expected %s" % (title, sym, got_port, want))
+            if plugin.get("bypassed") is not False:
+                problems.append("snapshot %r NAM bypassed is %r, expected False" % (title, plugin.get("bypassed")))
+        files = entry.get("files") or {}
+        for role in REHEARSAL_PLAYER_NAMES:
+            if role not in data:
+                continue
+            plugin = data[role]
+            info = files.get(role) or {}
+            filename = info.get("file") or os.path.basename(info.get("path") or "")
+            want_path = os.path.normpath(os.path.join(paths["user_files"], AUDIO_FOLDER, filename))
+            params = plugin.get("parameters") or {}
+            raw = params.get(AUDIOFILE_PATH_PARAM)
+            got = raw[0] if isinstance(raw, list) and raw else raw
+            if got != want_path:
+                problems.append("snapshot %r %s path is %r, expected %r" % (title, role, got, want_path))
+            if not os.path.isfile(want_path):
+                problems.append("staged audio file does not exist: %s" % want_path)
+            ports = plugin.get("ports") or {}
+            for plus_port in PLUS_ONLY_AUDIO_PORTS:
+                if plus_port in ports:
+                    problems.append("snapshot %r %s still has plus port %s" % (title, role, plus_port))
+            if plugin.get("bypassed") is not True:
+                problems.append("snapshot %r %s bypassed is %r, expected True" % (title, role, plugin.get("bypassed")))
+            for sym, want in (("enabled", 0.0), ("volume", 100.0), ("host_sync", 0.0), ("loop_mode", 1.0)):
+                got_port = ports.get(sym)
+                if got_port is None or abs(float(got_port) - want) > 0.0005:
+                    problems.append("snapshot %r %s %s is %r, expected %s" % (title, role, sym, got_port, want))
+    if song_positions and song_positions != sorted(song_positions):
+        problems.append("song snapshots are out of order: %r" % (song_positions,))
+    if expected_names and expected_names[0] in names and doc.get("current") != names.index(expected_names[0]):
+        problems.append("snapshots.json current is %r, expected song whole snapshot index %d" % (
+            doc.get("current"), names.index(expected_names[0])))
+    addressings_path = os.path.join(bundle_dir, "addressings.json")
+    addr_keys = []
+    if os.path.isfile(addressings_path):
+        with open(addressings_path, "r", encoding="utf-8") as fh:
+            addr = json.load(fh)
+        addr_keys = sorted(addr.keys())
+        for key in addr_keys:
+            if key.startswith("/cv/graph/") and not any(
+                    key.startswith("/cv/graph/%s/" % inst) for inst in instance_uris):
+                problems.append("addressings.json still names unsupported CV source %s" % key)
+    else:
+        problems.append("bundle has no addressings.json")
+    if problems:
+        raise PipelineError("desktop Rehearsal Backing bundle verification failed: " + "; ".join(problems))
+    return {
+        "bundle": bundle_dir,
+        "title": REHEARSAL_BOARD_TITLE,
+        "ttl_name": ttl_name,
+        "snapshot_names": names,
+        "current": doc.get("current"),
+        "song_snapshots": {entry["snapshot_name"]: names.index(entry["snapshot_name"])
+                           for entry in entries if entry["snapshot_name"] in names},
+        "players": list(REHEARSAL_PLAYER_NAMES),
+        "connections": ["%s -> %s" % pair for pair in arcs],
+        "addressings_json_keys": addr_keys,
+        "expected_snapshots": expected_names,
+    }
 
 
 def cmd_desktop(args):
     song_dir = _song_dir(args)
     state = _load_state(song_dir)
     dry = bool(getattr(args, "dry_run", False))
-    mod_desktop_dir = getattr(args, "mod_desktop_dir", None) or DESKTOP_DEFAULT_DIR
+    mod_desktop_dir = _desktop_install_dir(args)
     nam_ttl = _check_desktop_nam_ttl(mod_desktop_dir)
     paths = _desktop_paths(args)
     nam_path = _resolve_nam(args, song_dir, state)
@@ -4476,6 +5450,11 @@ def cmd_desktop(args):
     with tempfile.TemporaryDirectory(prefix="guitar-pipeline-desktop-") as tmp:
         source_desc, source_bundle = _load_desktop_bundle_source(args, tmp)
         source_files = _read_bundle_tree(source_bundle)
+        # Pi-Stomp effect-* folders carry LV2 state presets and media for its own
+        # bundle format; MOD Desktop reads the board TTL plus snapshots.json and
+        # resolves NAM/audio paths through user-files directly.
+        source_files = {name: data for name, data in source_files.items()
+                        if not name.startswith("effect-")}
         source_files, converted_from_plus = _desktop_source_files_for_stock(source_files)
         if converted_from_plus:
             print("Converted Audio File Plus source bundle to stock Audio File for MOD Desktop")
@@ -4615,6 +5594,220 @@ def cmd_desktop(args):
         print("Recorded desktop stage in %s" % _state_path(song_dir))
 
 
+def _display_song_source(song_dir, path):
+    abs_path = os.path.abspath(path)
+    if abs_path.startswith(os.path.abspath(song_dir) + os.sep):
+        return os.path.relpath(abs_path, song_dir).replace(os.sep, "/")
+    return path
+
+
+def _record_practice_mirror(state, record):
+    mirrors = state.get("desktop_mirror") if isinstance(state.get("desktop_mirror"), dict) else {}
+    mirrors = dict(mirrors)
+    mirrors["practice"] = record
+    mirrors["updated_utc"] = record.get("updated_utc") or _utc_now()
+    state["desktop_mirror"] = mirrors
+
+
+def _record_rehearsal_mirror(state, record):
+    rehearsal = state.setdefault("rehearsal", {})
+    rehearsal["desktop"] = record
+    mirrors = state.get("desktop_mirror") if isinstance(state.get("desktop_mirror"), dict) else {}
+    mirrors = dict(mirrors)
+    mirrors["rehearsal"] = record
+    mirrors["updated_utc"] = record.get("updated_utc") or _utc_now()
+    state["desktop_mirror"] = mirrors
+
+
+def _mirror_practice_to_desktop(args, song_dir, song_title, state):
+    caps = _desktop_capabilities(args)
+    if not caps["available"]:
+        record = {"status": "skipped", "reason": caps["reason"], "updated_utc": _utc_now()}
+        _record_practice_mirror(state, record)
+        _save_state(song_dir, state)
+        print("MOD Desktop mirror skipped (practice): %s" % caps["reason"])
+        return record
+    desk_args = argparse.Namespace(
+        song=song_title,
+        songs_dir=getattr(args, "songs_dir", None) or DEFAULT_SONGS_DIR,
+        nam=getattr(args, "nam", None),
+        backing=getattr(args, "backing", None),
+        bundle_source=getattr(args, "bundle_source", None),
+        pistomp=getattr(args, "pistomp", None) or PISTOMP_URL,
+        mod_url=getattr(args, "mod_url", None) or DESKTOP_URL,
+        mod_desktop_dir=getattr(args, "mod_desktop_dir", None),
+        mod_data_dir=getattr(args, "mod_data_dir", None),
+        user_files=getattr(args, "user_files", None),
+        pedalboards_dir=getattr(args, "pedalboards_dir", None),
+        dry_run=False,
+    )
+    try:
+        cmd_desktop(desk_args)
+    except Exception as e:
+        current = _load_state(song_dir)
+        record = {"status": "failed", "error": str(e), "updated_utc": _utc_now()}
+        _record_practice_mirror(current, record)
+        _save_state(song_dir, current)
+        print("MOD Desktop mirror failed (practice): %s" % e)
+        state.clear()
+        state.update(current)
+        return record
+    current = _load_state(song_dir)
+    desktop = current.get("desktop") if isinstance(current.get("desktop"), dict) else {}
+    record = {
+        "status": "mirrored",
+        "bundle": desktop.get("bundle"),
+        "bundle_sha256": desktop.get("bundle_sha256"),
+        "snapshot_name": desktop.get("snapshot_name"),
+        "snapshot_index": desktop.get("snapshot_index"),
+        "updated_utc": _utc_now(),
+    }
+    _record_practice_mirror(current, record)
+    _save_state(song_dir, current)
+    state.clear()
+    state.update(current)
+    print("MOD Desktop mirror complete (practice): %s snapshot %r" % (
+        record.get("bundle"), record.get("snapshot_name")))
+    return record
+
+
+def _mirror_rehearsal_to_desktop(args, song_dir, song_title, state):
+    rehearsal = state.setdefault("rehearsal", {})
+    entries = _rehearsal_set_entries(rehearsal)
+    if not entries:
+        record = {"status": "skipped", "reason": "no rehearsal sets recorded", "updated_utc": _utc_now()}
+        _record_rehearsal_mirror(state, record)
+        _save_state(song_dir, state)
+        print("MOD Desktop mirror skipped (rehearsal): no rehearsal sets recorded")
+        return record
+    caps = _desktop_capabilities(args)
+    if not caps["available"]:
+        record = {"status": "skipped", "reason": caps["reason"], "updated_utc": _utc_now()}
+        _record_rehearsal_mirror(state, record)
+        _save_state(song_dir, state)
+        print("MOD Desktop mirror skipped (rehearsal): %s" % caps["reason"])
+        return record
+    paths = caps["paths"]
+    mod_url = getattr(args, "mod_url", None) or DESKTOP_URL
+    try:
+        nam_path = _resolve_nam(args, song_dir, state)
+        nam_target = os.path.normpath(os.path.join(
+            paths["user_files"], NAM_FOLDER, os.path.basename(nam_path)))
+        nam_levels = rehearsal.get("nam_levels") or ((rehearsal.get("deploy") or {}).get("nam_levels")) or {}
+        nam_levels = {
+            "input_level": float(nam_levels.get("input_level", 0.0)),
+            "output_level": float(nam_levels.get("output_level", 0.0)),
+        }
+        audio_sources = {}
+        missing = []
+        for entry in entries:
+            files = entry.get("files") or {}
+            for role in REHEARSAL_PLAYER_NAMES:
+                info = files.get(role) or {}
+                rel = info.get("path")
+                filename = info.get("file") or (os.path.basename(rel) if rel else "")
+                local = os.path.join(song_dir, rel) if rel else ""
+                if not filename or not os.path.isfile(local):
+                    missing.append("%s/%s" % (entry.get("snapshot_name"), role))
+                    continue
+                audio_sources[filename] = local
+        if missing:
+            raise PipelineError("missing rehearsal audio sources for MOD Desktop: %s" % ", ".join(missing))
+        with tempfile.TemporaryDirectory(prefix="guitar-pipeline-desktop-rehearsal-") as tmp:
+            source_desc, source_bundle = _load_desktop_rehearsal_source(args, tmp)
+            source_files = _read_bundle_tree(source_bundle)
+            adapted_files, adaptation = _desktop_adapt_rehearsal_bundle(
+                source_files, caps["uris"], song_title, rehearsal,
+                paths["user_files"], nam_target, nam_levels)
+            nam_copy = _copy_desktop_user_file(nam_path, nam_target)
+            audio_copies = {}
+            for filename in sorted(audio_sources):
+                target = os.path.normpath(os.path.join(paths["user_files"], AUDIO_FOLDER, filename))
+                copied = _copy_desktop_user_file(audio_sources[filename], target)
+                audio_copies[filename] = {
+                    "path": target,
+                    "file": filename,
+                    "source": _display_song_source(song_dir, audio_sources[filename]),
+                    "action": copied["action"],
+                    "bytes": copied["bytes"],
+                    "sha256": copied["sha256"],
+                }
+            target_bundle = os.path.normpath(os.path.join(
+                paths["pedalboards"], DESKTOP_REHEARSAL_BUNDLE_NAME))
+            bundle_sha = _bundle_files_sha256(adapted_files)
+            bundle_unchanged = _bundle_is_unchanged(adapted_files, target_bundle)
+            if bundle_unchanged:
+                bundle_action = "unchanged"
+            elif os.path.isdir(target_bundle):
+                bundle_action = "replaced"
+            else:
+                bundle_action = "written"
+            if not bundle_unchanged:
+                _write_desktop_bundle(adapted_files, target_bundle)
+            verified = _verify_desktop_rehearsal_bundle(
+                target_bundle, song_title, nam_target, nam_levels, rehearsal, paths, caps["uris"])
+            live = _verify_desktop_rehearsal_live(
+                mod_url, paths["pedalboards"], target_bundle,
+                nam_target, rehearsal, paths)
+        print("MOD Desktop Rehearsal Backing: %s (%s, snapshot %s)" % (
+            target_bundle, bundle_action, ", ".join(repr(name) for name in verified["snapshot_names"])))
+        if adaptation["removed_instances"]:
+            print("MOD Desktop rehearsal omitted unsupported plugins: %s" %
+                  ", ".join(adaptation["removed_instances"]))
+        if live.get("available"):
+            print("MOD Desktop rehearsal live check: %d snapshot(s) loaded" % len(live.get("checks") or []))
+        else:
+            print("MOD Desktop rehearsal not checked live: %s" % live.get("reason"))
+        record = {
+            "status": "mirrored",
+            "board": REHEARSAL_BOARD_TITLE,
+            "bundle": target_bundle,
+            "bundle_source": source_desc,
+            "bundle_sha256": bundle_sha,
+            "bundle_action": bundle_action,
+            "removed_instances": adaptation["removed_instances"],
+            "converted_instances": adaptation["converted_instances"],
+            "plugins": adaptation["plugins"],
+            "snapshots": adaptation["snapshot_names"],
+            "song_snapshots": adaptation["song_snapshot_names"],
+            "user_files": {
+                "dir": paths["user_files"],
+                "nam": {
+                    "path": nam_target,
+                    "file": os.path.basename(nam_path),
+                    "source": _display_song_source(song_dir, nam_path),
+                    "action": nam_copy["action"],
+                    "bytes": nam_copy["bytes"],
+                    "sha256": nam_copy["sha256"],
+                },
+                "audio": audio_copies,
+            },
+            "verification": verified,
+            "live": live,
+            "updated_utc": _utc_now(),
+        }
+    except Exception as e:
+        record = {"status": "failed", "error": str(e), "updated_utc": _utc_now()}
+        _record_rehearsal_mirror(state, record)
+        _save_state(song_dir, state)
+        print("MOD Desktop mirror failed (rehearsal): %s" % e)
+        return record
+    _record_rehearsal_mirror(state, record)
+    _save_state(song_dir, state)
+    print("Recorded rehearsal desktop mirror in %s" % _state_path(song_dir))
+    return record
+
+
+def cmd_desktop_rehearsal(args):
+    song_dir = _song_dir(args)
+    state = _load_state(song_dir)
+    record = _mirror_rehearsal_to_desktop(args, song_dir, args.song, state)
+    if record.get("status") != "mirrored":
+        raise PipelineError("MOD Desktop rehearsal mirror %s: %s" % (
+            record.get("status"), record.get("reason") or record.get("error")))
+    return record
+
+
 def cmd_deploy(args):
     song_dir = _song_dir(args)
     state = _load_state(song_dir)
@@ -4747,6 +5940,7 @@ def cmd_deploy(args):
     }
     _save_state(song_dir, state)
     print("Deploy complete; state saved to %s" % _state_path(song_dir))
+    _mirror_practice_to_desktop(args, song_dir, song_title, state)
 
 
 def _find_media_tool(name, explicit=None):
@@ -6886,6 +8080,7 @@ def cmd_rehearsal(args):
     rehearsal["updated_utc"] = _utc_now()
     _save_state(song_dir, state)
     print("Rehearsal deploy complete; state saved to %s" % _state_path(song_dir))
+    _mirror_rehearsal_to_desktop(args, song_dir, song_title, state)
     return {"board": deploy["board"], "bundle": deploy["bundle"], "snapshots": deploy["snapshots"]}
 
 
@@ -7120,11 +8315,17 @@ def main(argv=None):
     q.add_argument("--songs-dir", default=songs_default)
     q.add_argument("--dry-run", action="store_true")
 
-    q = sub.add_parser("deploy", help="Upload song files and update its snapshot on the Pi-Stomp")
+    q = sub.add_parser("deploy", help="Upload song files, update its snapshot on the Pi-Stomp and mirror it to MOD Desktop")
     q.add_argument("song")
     q.add_argument("--nam", help="Amp capture .nam file (default: from pistomp.txt or practice.json)")
     q.add_argument("--backing", help="Backing file (default: the recorded backing in practice.json)")
+    q.add_argument("--bundle-source", help="Local backup folder, .pedalboard folder, or bundle archive for the MOD Desktop mirror instead of the Pi-Stomp")
     q.add_argument("--pistomp", default=PISTOMP_URL)
+    q.add_argument("--mod-url", default=DESKTOP_URL)
+    q.add_argument("--mod-desktop-dir", default=DESKTOP_DEFAULT_DIR)
+    q.add_argument("--mod-data-dir", help="Override MOD Desktop data folder")
+    q.add_argument("--user-files", help="Override MOD Desktop user-files folder")
+    q.add_argument("--pedalboards-dir", help="Override MOD Desktop user pedalboards folder")
     q.add_argument("--backups-dir", default=backups_default)
     q.add_argument("--songs-dir", default=songs_default)
     q.add_argument("--dry-run", action="store_true")
@@ -7137,10 +8338,24 @@ def main(argv=None):
     q.add_argument("--pistomp", default=PISTOMP_URL)
     q.add_argument("--mod-url", default=DESKTOP_URL)
     q.add_argument("--mod-desktop-dir", default=DESKTOP_DEFAULT_DIR)
+    q.add_argument("--mod-data-dir", help="Override MOD Desktop data folder")
     q.add_argument("--user-files", help="Override MOD Desktop user-files folder")
     q.add_argument("--pedalboards-dir", help="Override MOD Desktop user pedalboards folder")
     q.add_argument("--songs-dir", default=songs_default)
     q.add_argument("--dry-run", action="store_true")
+
+    q = sub.add_parser("desktop-rehearsal", help="Stage the song's Rehearsal Backing board for MOD Desktop when its plugins allow")
+    q.add_argument("song")
+    q.add_argument("--nam", help="Amp capture .nam file (default: from pistomp.txt or practice.json)")
+    q.add_argument("--rehearsal-bundle-source", help="Local backup folder, .pedalboard folder, or bundle archive instead of the Pi-Stomp")
+    q.add_argument("--rehearsal-bundle", help="Pi-Stomp bundle path to fetch (default: /home/pistomp/data/.pedalboards/Rehearsal_Backin.pedalboard)")
+    q.add_argument("--pistomp", default=PISTOMP_URL)
+    q.add_argument("--mod-url", default=DESKTOP_URL)
+    q.add_argument("--mod-desktop-dir", default=DESKTOP_DEFAULT_DIR)
+    q.add_argument("--mod-data-dir", help="Override MOD Desktop data folder")
+    q.add_argument("--user-files", help="Override MOD Desktop user-files folder")
+    q.add_argument("--pedalboards-dir", help="Override MOD Desktop user pedalboards folder")
+    q.add_argument("--songs-dir", default=songs_default)
 
     q = sub.add_parser("section", help="Jump to a sections.json section or A/B loop with Audio File Plus")
     q.add_argument("song")
@@ -7154,7 +8369,7 @@ def main(argv=None):
     q.add_argument("--songs-dir", default=songs_default)
     q.add_argument("--dry-run", action="store_true")
 
-    q = sub.add_parser("rehearsal", help="Build and deploy the Rehearsal Backing board on the Pi-Stomp")
+    q = sub.add_parser("rehearsal", help="Build and deploy the Rehearsal Backing board on the Pi-Stomp and mirror it to MOD Desktop")
     q.add_argument("song")
     q.add_argument("--job", help="StemDeck job id (default: recorded in practice.json)")
     q.add_argument("--section", action="append", default=[], help="Section name from sections.json; omit to build every section in start order")
@@ -7165,6 +8380,12 @@ def main(argv=None):
     q.add_argument("--prune-uploads-only", action="store_true", help="Remove earlier rehearsal audio uploads for this song without rebuilding or redeploying; run after live verification")
     q.add_argument("--cycler-bundle", help="Stem Cycler aarch64 bundle archive when not already installed")
     q.add_argument("--announcer-bundle", help="Stem Announcer aarch64 bundle archive when not already installed")
+    q.add_argument("--rehearsal-bundle-source", help="Local backup folder, .pedalboard folder, or bundle archive for the MOD Desktop mirror instead of the Pi-Stomp")
+    q.add_argument("--mod-url", default=DESKTOP_URL)
+    q.add_argument("--mod-desktop-dir", default=DESKTOP_DEFAULT_DIR)
+    q.add_argument("--mod-data-dir", help="Override MOD Desktop data folder")
+    q.add_argument("--user-files", help="Override MOD Desktop user-files folder")
+    q.add_argument("--pedalboards-dir", help="Override MOD Desktop user pedalboards folder")
     q.add_argument("--ffmpeg", help="ffmpeg executable for FLAC assembly")
     q.add_argument("--ffprobe", help="ffprobe executable for audio probes")
     q.add_argument("--rollback", action="store_true", help="Restore the previous current board recorded by the last deploy")
@@ -7257,6 +8478,8 @@ def main(argv=None):
             cmd_section(args)
         elif args.cmd == "desktop":
             cmd_desktop(args)
+        elif args.cmd == "desktop-rehearsal":
+            cmd_desktop_rehearsal(args)
         elif args.cmd == "rehearsal":
             cmd_rehearsal(args)
         elif args.cmd == "practice":
