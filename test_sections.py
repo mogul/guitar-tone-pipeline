@@ -929,7 +929,7 @@ class SyncTests(unittest.TestCase):
             "sets": sets,
             "song_tag": 1,
             "deploy": {
-                "board": gp.REHEARSAL_BOARD_TITLE,
+                "board": gp.BAND_BOARD_TITLE,
                 "nam_target": gp.USER_FILES + "/" + gp.NAM_FOLDER + "/" + LENNY_NAM_FILE,
                 "verification": {"snapshot_names": [entry["snapshot_name"] for entry in sets.values()]},
             },

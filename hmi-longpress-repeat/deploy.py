@@ -196,7 +196,7 @@ def main():
 
         query = urllib.parse.urlencode({"x": 600, "y": 400, "uri": INSTALLER_URI})
         t0 = time.time()
-        # /effect/add//graph/installer returns false on the live Practice Backing
+        # /effect/add//graph/installer returns false on the live Stage Backing
         # board even for this valid plugin; a distinct graph path instantiates it.
         status, body = _request(opener, "GET", base + "/effect/add//graph/hmiinstaller?" + query, timeout=60)
         print("trigger installer: %s %s (%.1fs)" % (status, _text(status, body)[:200], time.time() - t0), flush=True)

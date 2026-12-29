@@ -69,7 +69,7 @@ python generate_clips.py
 The plugin version in the TTL is LV2 minor 1 / micro 0 (release 1.0.0;
 MOD-UI displays 1.0). The plugin has no modgui panel; MOD-UI shows its
 generic controls. `out_l` wires to `playback_1` and `out_r` to `playback_2` on
-the Rehearsal Backing board.
+the Band Backing board.
 
 ## Host test and bundle check
 
@@ -103,5 +103,5 @@ IMAGE=localhost/carla-cross:bookworm ./build-aarch64.sh
 ```
 
 The helper's rehearsal stage installs this bundle on the Pi-Stomp through
-`_ensure_announcer_installed`, wires it into the Rehearsal Backing board and
+`_ensure_announcer_installed`, wires it into the Band Backing board and
 maps the cycler run and gate CVs to its four inputs.

@@ -131,7 +131,7 @@ class AudioFilePlusPiStompTests(unittest.TestCase):
         boards = gp._json_request(self.opener, "GET", self.base + "/pedalboard/list", timeout=30)
         board = next((b for b in boards if b.get("title") == gp.BOARD_TITLE), None)
         self.assertIsNotNone(board)
-        self.assertFalse(bool(board.get("broken")), "saved Practice Backing board is marked broken")
+        self.assertFalse(bool(board.get("broken")), "saved Stage Backing board is marked broken")
         gp._load_board(self.base, board["bundle"], self.opener)
         time.sleep(0.8)
         snapshots = gp._json_request(self.opener, "GET", self.base + "/snapshot/list", timeout=20)
