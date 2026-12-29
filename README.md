@@ -1,105 +1,166 @@
-# Guitar tone pipeline
+# From Google Sheet to live tones
 
-A repeatable, no-subscription workflow from an assigned song to a six-stem StemDeck practice session, a Tone3000 NAM guitar capture, a footswitch-toggled backing track on a Pi-Stomp v3, a rehearsal backing board for missing band members, and a parallel practice station in MOD Desktop on a Windows PC.
+**Guitar tone pipeline.** Edit one Google Sheet and get your song's live guitar tone, a backing track for solo practice, and rehearsal mixes for group practice — on a pedal (Pi-Stomp) and mirrored on your computer (MOD Desktop).
 
-The full, step-by-step instructions are in [`RUNBOOK.md`](RUNBOOK.md) at the repository root.
+You do not need a paid account or a subscription. The Google Sheet is the control plane: it holds your song list and each song's section map, and a single sync step turns it into everything you need to play.
 
-## What is here
+## How it works at a glance
 
-| Path | What it is |
+```mermaid
+flowchart LR
+    Sheet["Google Sheet<br/>song list and section map"]
+    Sync["Sync<br/>builds and updates everything"]
+    Ready["Your pedal or computer"]
+    Tone["Live guitar tone"]
+    Solo["Solo practice<br/>backing track without guitar"]
+    Group["Group practice<br/>band mixes and count-in click"]
+
+    Sheet --> Sync --> Ready
+    Ready --> Tone
+    Ready --> Solo
+    Ready --> Group
+```
+
+1. **Edit the Google Sheet.** Add a song, its source link, and a section map (section names and bar counts).
+2. **Run sync.** It reads the Sheet, imports anything new, updates anything changed, and puts the result on your pedal and computer.
+3. **Play.** Use the pedal or computer for solo practice with the backing track, or switch to the rehearsal board for group practice.
+
+## What you get
+
+- **A live guitar tone.** Each song gets a captured guitar tone (a "tone capture" from the free Tone3000 library) chosen to match the recording's rig.
+- **A backing track for solo practice.** The song with the guitar part removed, so you can play your part along with the band.
+- **Section maps.** Intro, verse, chorus and so on, matched to the song's real bar timing, so you can jump to a section or loop a section on the pedal.
+- **A rehearsal board for group practice.** Drums, bass and vocals kept separate, with a one-bar count-in click before the band comes in. You can switch between band mixes on the pedal to fill in for a missing bandmate.
+- **The same boards on your computer.** MOD Desktop mirrors the pedal's boards for practice without a pedal attached.
+
+## The pieces, in plain words
+
+| Piece | What it does for you |
 | --- | --- |
-| `guitar_pipeline.py` | Python 3 standard-library helper (version 0.35.0). Commands: `lookup`, `search`, `add`, `split`, `sections` (local table, shared Google Sheet map, or StemDeck read-back), `backing`, `rehearsal`, `deploy`, `desktop`, `desktop-rehearsal`, `youtube`, `practice`, `section` and `sync`. `deploy` and `rehearsal` also mirror their Pi-Stomp boards to the local MOD Desktop whenever its installed plugins and folders allow, cleaning stray source blocks and adding each board's Notes documentation; `sync` runs any missing or stale backing, `Practice Backing` and `Rehearsal Backing` deployment stages for synced songs. `add`, `deploy`, `rehearsal`, `desktop` and `desktop-rehearsal` read each `.nam` capture's metadata and print a `NAM capture check` line (drive gain heuristic, loudness, cabinet) and a warning when a distorted rig uses a near-linear capture or an amp-only capture runs without an IR loader. |
-| `pistomp_backup.py` | Backs up the Pi-Stomp's custom boards, user files and banks over HTTP, with no SSH needed. |
-| `RUNBOOK.md` | The complete runbook: what to install, per-song steps, the one-command YouTube import, Pi-Stomp setup and update, the Rehearsal Backing board, mod-host patching, the MOD Desktop practice stage, backup and restore, and limits. |
-| `stem-cycler.lv2/` | Source for the Stem Cycler LV2 plugin (1.4.0, with per-snapshot pre-roll, separate click/stem run and seek outputs and a click loop-point CV output) used by the Rehearsal Backing board. |
-| `stem-announcer.lv2/` | Source, build recipe, host test and eight pre-rendered voice clips for the Stem Announcer LV2 plugin that speaks Rehearsal Backing mix changes. |
-| `mod-host-cv-fix/` | Patches, build scripts and installer for the Pi-Stomp mod-host CPU monitor and CV mapping fixes. |
-| `hmi-longpress-repeat/` | Patch, build script and installer for the Pi-Stomp HMI `footswitch_chords.py` hold-repeat change. |
-| `test_*.py` | Host tests for the helper stages (`test_sections.py`, `test_youtube.py`, `test_rehearsal.py`, `test_desktop_mirror.py`, `test_hmi_longpress_repeat.py`, `test_practice_board.py`, `test_nam_capture.py`) and live Pi-Stomp checks. |
-| `songs/<Artist - Title>/` | Per-song configuration and tone notes. |
+| **Google Sheet** | The control plane: a shared spreadsheet holding your song list and each song's section map. It is the only place you edit songs. |
+| **Sync** | The helper action that reads the Sheet and makes your pedal and computer match it. |
+| **StemDeck** | A desktop app that separates a song into six parts (vocals, drums, bass, guitar, piano, other) and keeps the song's beat and bar grid. |
+| **ToneAdapt** | A free community page showing the guitar, amp and pedal rig used on the recording. |
+| **Tone3000** | A free library of guitar tone captures. No account is needed; captures are for personal use only. |
+| **Pi-Stomp** | The physical pedal board (with footswitches and a small screen) that plays your guitar tone, backing track and rehearsal audio. |
+| **MOD Desktop** | A desktop app that gives your computer the same practice boards, without a pedal. |
+| **Board** | A saved setup on the pedal or computer. `Practice Backing` holds your song tones and backing tracks; `Rehearsal Backing` holds the band mixes and count-ins. |
+| **Snapshot** | A saved preset within a board: one per song on `Practice Backing`, and the whole song plus each section on `Rehearsal Backing`. |
 
-## Song configuration and notes
+## What lives in the Google Sheet
 
-Each included song folder holds the text files that describe its tone and stage setup:
+Think of the Sheet as your songbook. It has two kinds of tabs.
 
-- `pistomp.txt`: the Pi-Stomp board bundle and the chosen A1/A2 capture file names.
-- `tone/tone-notes.md`: the free ToneAdapt rig, the chosen and alternate Tone3000 captures, and loading notes.
-- `practice.json` (where present): the recorded workflow state, including the Pi-Stomp deploy and MOD Desktop stage results.
+### The Cover tab
 
-Included songs:
+One row per song:
 
-- **Green Day - When I Come Around**: `pistomp.txt`, `tone/tone-notes.md`.
-- **Lenny Kravitz - Are You Gonna Go My Way**: `pistomp.txt`, `tone/tone-notes.md`, `practice.json`.
+| Artist | Song | Source link | Song map tab |
+| --- | --- | --- | --- |
+| Green Day | When I Come Around | `https://www.youtube.com/watch?v=...` | `WICA` |
+| Lenny Kravitz | Are You Gonna Go My Way | `https://www.youtube.com/watch?v=...` | `AYGGMW` |
 
-Audio stems, exported backing tracks, Tone3000 `.nam` captures, Pi-Stomp backups, MOD Desktop pedalboard bundles and browser cookies are intentionally not in this repository. Tone3000 captures are licensed for personal use and must not be redistributed, and audio, cookies and backups are machine-specific. Run `guitar_pipeline.py add` to download captures into your own song folder.
+- **Artist** and **Song** make the song's name everywhere (`Artist - Song`).
+- **Source link** is where sync gets the audio for a new song. For example, paste a YouTube link.
+- **Song map tab** is the exact name of that song's tab in the same Sheet.
+- Optional columns — `Documented bpm`, `Method app link`, `StemDeck job` and `Notes` — are kept for reference and band coordination.
 
-## Requirements
+### Each song's map tab
 
-- Python 3 (standard library only; no third-party packages).
-- Optional services and tools used by the workflow stages:
-  - StemDeck 0.23.0 at `http://127.0.0.1:8000`
-  - Pi-Stomp v3 running MOD-UI on port 80 and the MOD file manager on port 8081
-  - MOD Desktop 0.14.4 on Windows, web GUI at `http://127.0.0.1:18181`
-  - ToneAdapt community pages and Tone3000 public capture pages (no account needed)
-  - Optional shared Google Sheet section corpus read with a service-account key (standard library only; no Google packages needed)
-  - `yt-dlp` with a signed-in Firefox profile for the `youtube` command
-  - Podman or Docker only for building the Stem Cycler or mod-host packages
+One row per section, in song order:
 
-## Quick start
+| Section | Bars |
+| --- | --- |
+| Intro | 8 |
+| Verse | 16 |
+| Chorus | 8 |
+| Outro | 4 |
 
+- **Section** is the name. Keep names unique; a `Total` row is ignored.
+- **Bars** is the number of bars (measures) in that section.
+- Extra columns to the right, such as Lead, Rhythm, Bass, Vocals or Notes, are for the band; the pipeline ignores them.
+
+Sync checks each map against the song's bar grid. If the bar counts do not line up, it stops and tells you rather than guessing.
+
+## Everyday use
+
+1. **Put the song in the Sheet.** Add a Cover row and a map tab for the song. Before the first sync for a new song, also choose its guitar tone capture from Tone3000, guided by the ToneAdapt rig page — the [Runbook](RUNBOOK.md) has the exact steps.
+2. **Run sync.** It reads the Sheet and does only the missing work: imports new songs, updates changed section maps, exports backing and rehearsal audio when needed, and deploys anything missing or stale to the pedal before mirroring it to the computer. Running it again with no changes is safe and reports everything up to date. The single command is `python guitar_pipeline.py sync` (it takes no song arguments); one-time setup is in the [Runbook](RUNBOOK.md).
+3. **Play on the pedal.**
+   - **Solo:** choose the `Practice Backing` board and your song's snapshot (shown as initials, like `WICA` for *When I Come Around*). The backing starts off. Tap footswitch **D** to start or pause it. Long-press **A** or **B** to move between song snapshots; long-press **C** opens the tuner.
+   - **Group:** choose the `Rehearsal Backing` board and the whole-song or section snapshot you want. Tap footswitch **B** to cycle through the band mixes; hold **B** to move to the next snapshot. A one-bar count-in plays before the band comes in.
+4. **Or play on the computer.** Open MOD Desktop, choose `Practice Backing` or `Rehearsal Backing`, and pick the song snapshot. Use the on-screen controls shown in the board's yellow Notes panel to start the backing and turn parts on or off. See "Good to know" for how the computer is simpler than the pedal.
+
+## The deeper view: how the whole pipeline works
+
+```mermaid
+flowchart TB
+    subgraph Control["1. Google Sheet: the control plane"]
+        Cover["Cover tab<br/>songs, source links, map tab names"]
+        MapTab["Song map tab<br/>section names and bar counts"]
+    end
+
+    Sync["2. Sync<br/>reads what changed"]
+
+    Cover --> Sync
+    MapTab --> Sync
+
+    subgraph Prep["3. Prepared for each song"]
+        Audio["Song audio<br/>from the Cover Source link"]
+        Split["StemDeck<br/>separates into 6 parts"]
+        Sections["Section timings<br/>Sheet sections matched to the bar grid"]
+        Backing["Backing track<br/>song without guitar"]
+        RehAudio["Rehearsal audio<br/>drums, bass, vocals and count-in click"]
+        Tone["Guitar tone capture<br/>chosen once from ToneAdapt and Tone3000"]
+        Audio --> Split
+        Split --> Backing
+        Split --> Sections
+        MapTab -.->|"section rows"| Sections
+        Split --> RehAudio
+        Sections --> RehAudio
+    end
+
+    Sync -->|"new song"| Audio
+
+    Deploy["4. Deploy and mirror<br/>pedal first, then computer"]
+    Backing --> Deploy
+    Sections --> Deploy
+    RehAudio --> Deploy
+    Tone --> Deploy
+    Sync --> Deploy
+
+    PiPractice["Pedal: Practice Backing<br/>tone and backing track"]
+    PcPractice["Computer: Practice Backing<br/>mirrored"]
+    PiReh["Pedal: Rehearsal Backing<br/>whole song and section mixes"]
+    PcReh["Computer: Rehearsal Backing<br/>mirrored"]
+
+    Deploy --> PiPractice --> Solo["Solo practice"]
+    Deploy --> PcPractice --> Solo
+    Deploy --> PiReh --> Group["Group practice<br/>fill in for missing bandmates"]
+    Deploy --> PcReh --> Group
 ```
-git clone https://github.com/mogul/guitar-tone-pipeline.git
-cd guitar-tone-pipeline
-python guitar_pipeline.py --help
-python pistomp_backup.py --help
-```
 
-Then follow [`RUNBOOK.md`](RUNBOOK.md) from the top. Every workflow stage accepts `--dry-run` and prints its plan without changing StemDeck, the Pi-Stomp, MOD Desktop or `practice.json`.
+In plain words:
 
-To import a YouTube URL and run the song workflow with a freshly exported cookie file:
+- **The Sheet stays in charge.** Sync reads the Cover tab and each song's map tab; nothing else decides which songs exist or how they are arranged.
+- **Every song runs through the same build.** Its audio comes from the Source link, StemDeck separates it into six parts and records the bar grid, and the Sheet's Section and Bars rows are matched to that grid for exact section timings. The no-guitar backing track and the rehearsal audio (drums, bass, vocals plus a count-in click for the whole song and each section) are exported from those parts.
+- **The tone is chosen once per song.** ToneAdapt shows the recording rig; you pick a matching Tone3000 capture and it lives in the song folder. Deploy puts that tone together with the backing and rehearsal audio on the pedal's two boards, then mirrors them to MOD Desktop.
+- **Only what is missing or stale gets rebuilt.** A second sync with no Sheet changes reports the songs up to date.
 
-```
-python guitar_pipeline.py youtube "https://www.youtube.com/watch?v=..." "Artist - Title"
-```
+## Good to know
 
-## Repository layout
+- **Free, but personal.** ToneAdapt and Tone3000 need no paid account. Tone3000 captures are licensed for personal use — do not share or redistribute captures, stems, backing tracks or browser cookie files. Only use audio you have the right to use.
+- **The pedal is the full experience.** MOD Desktop mirrors the same boards, songs and audio on the computer, but its built-in player lacks the pedal's section looping and automatic band-mix switching. On the computer, turn players on and off yourself; section snapshots change the count-in click while the shared drum, bass and vocal tracks start from the beginning. Use the pedal for full section loops and one-tap band mixes.
+- **The pedal screen uses initials.** To fit the small screen, songs are labelled with the uppercase initials of their title: `WICA` for *When I Come Around*, `AYGGMW` for *Are You Gonna Go My Way*.
+- **Sync adds and updates; it does not delete.** Removing a row from the Sheet does not remove the song from your pedal or computer.
+- **Stems and tones are close, not identical.** Separated parts and tone captures approximate the recording; pick an alternate capture if the first one does not feel right.
 
-```
-README.md
-RUNBOOK.md
-guitar_pipeline.py
-pistomp_backup.py
-mod-host-cv-fix/
-hmi-longpress-repeat/
-stem-cycler.lv2/
-stem-announcer.lv2/
-test_audiofile_plus.py
-test_desktop_mirror.py
-test_hmi_longpress_repeat.py
-test_modhost_cv.py
-test_nam_capture.py
-test_pistomp_endpoints.py
-test_practice_board.py
-test_rehearsal.py
-test_rehearsal_live.py
-test_sections.py
-test_youtube.py
-songs/
-  Green Day - When I Come Around/
-    pistomp.txt
-    tone/tone-notes.md
-  Lenny Kravitz - Are You Gonna Go My Way/
-    pistomp.txt
-    practice.json
-    tone/tone-notes.md
-```
+## Setup, commands and troubleshooting
 
-## Pi-Stomp song labels
+Everything technical lives in **[RUNBOOK.md](RUNBOOK.md)**, written for the Windows computer where this pipeline was first set up:
 
-Pi-Stomp and MOD Desktop scenes omit the artist and use the song title's uppercase initials to fit the small screen: `AYGGMW` for `Are You Gonna Go My Way` and `WICA` for `When I Come Around`. The `Practice Backing` snapshot uses the abbreviation directly; `Rehearsal Backing` snapshots use `Whole - Rehearsal - AYGGMW` and `<section> - Rehearsal - AYGGMW`. On MOD Desktop the mirrored `Rehearsal Backing` board keeps those snapshot names; when its install has only stock Audio File it drops the Pi-Stomp-only Stem Cycler and Stem Announcer plugins, converts the four Audio File Plus players to stock Audio File, and all four stem players start bypassed, so section snapshots only swap the short click file while the shared stems still play from the start.
-
-## Notes on paths and captures
-
-`RUNBOOK.md` was written for the Windows PC where this pipeline was set up, so it contains Windows paths (including the original `Music\GuitarPipeline` folder). On another machine, create the same song folders with `guitar_pipeline.py add` and pass your own paths where a command shows a local path.
-
-Only separate audio you have the right to use, and do not share stems, backing tracks, `.nam` captures or cookie files. The helper downloads captures directly from Tone3000 into your own song folder.
+- one-time installation and setup (StemDeck, Pi-Stomp, MOD Desktop, the helper and the Google Sheet connection)
+- exact commands and flags for every stage
+- Google Sheet setup under "Shared Google Sheet section corpus"
+- backing up, restoring and updating the Pi-Stomp
+- limits and known constraints
