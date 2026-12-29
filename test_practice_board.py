@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host tests for removing the empty Default snapshot from Practice Backing.
+"""Host tests for removing the empty Default snapshot from Stage Backing.
 
 A board whose snapshots start with an empty Default opens silent and
 unprocessed when Default is recalled: the snapshot writes an empty NAM model
@@ -100,12 +100,12 @@ def _bundle_tar(snapshots, current):
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         def add(name, data):
-            info = tarfile.TarInfo("Practice_Backing.pedalboard/" + name)
+            info = tarfile.TarInfo("Stage_Backing.pedalboard/" + name)
             info.size = len(data)
             tf.addfile(info, io.BytesIO(data))
         add("snapshots.json", json.dumps({"current": current, "snapshots": snapshots}, indent=2).encode("utf-8"))
         add("addressings.json", b"{}")
-        add("Practice_Backing.ttl", _practice_ttl().encode("utf-8"))
+        add("Stage_Backing.ttl", _practice_ttl().encode("utf-8"))
     return buf.getvalue()
 
 
@@ -362,7 +362,7 @@ class DesktopSnapshotTests(unittest.TestCase):
         ]
         for src, dst in arcs:
             ttl.append("<%s> ingen:tail <%s> ; ingen:head <%s> ." % (src, src, dst))
-        with open(os.path.join(bundle_dir, "Practice_Backing.ttl"), "w", encoding="utf-8") as fh:
+        with open(os.path.join(bundle_dir, "Stage_Backing.ttl"), "w", encoding="utf-8") as fh:
             fh.write("\n".join(ttl) + "\n")
         with open(os.path.join(bundle_dir, "addressings.json"), "w", encoding="utf-8") as fh:
             json.dump({}, fh)
@@ -409,7 +409,7 @@ class DesktopSnapshotTests(unittest.TestCase):
         self.assertEqual(set(staged), {"nam", "audiofile", "notes"})
         note = staged["notes"]
         self.assertFalse(note["bypassed"])
-        self.assertEqual(note["parameters"][gp.NOTES_TEXT_PARAM], [gp.PRACTICE_NOTE_TEXT, "s"])
+        self.assertEqual(note["parameters"][gp.NOTES_TEXT_PARAM], [gp.STAGE_NOTE_TEXT, "s"])
         self.assertEqual(note["parameters"][gp.NOTES_FONT_HEIGHT_PARAM], [gp.NOTES_FONT_HEIGHT, "i"])
         self.assertNotIn("tone3000", json.dumps(doc))
 
@@ -427,7 +427,7 @@ class DesktopSnapshotTests(unittest.TestCase):
         doc = {"current": 0, "snapshots": [_song_snapshot()]}
         info = gp._rewrite_desktop_snapshots(doc, SONG, self.user_files, self.nam_target, self.audio_target)
         bundle_dir = self._staged_bundle(doc)
-        ttl_path = os.path.join(bundle_dir, "Practice_Backing.ttl")
+        ttl_path = os.path.join(bundle_dir, "Stage_Backing.ttl")
         with open(ttl_path, encoding="utf-8") as fh:
             ttl = fh.read()
         ttl = ttl.replace("<nam>, <audiofile>, <notes>", "<nam>, <audiofile>, <notes>, <Eq10>")
@@ -437,6 +437,90 @@ class DesktopSnapshotTests(unittest.TestCase):
         with self.assertRaises(gp.PipelineError) as ctx:
             gp._verify_desktop_bundle(bundle_dir, SONG, self.nam_target, self.audio_target, info)
         self.assertIn("unexpected plugin block", str(ctx.exception))
+
+
+class StateRenameMigrationTests(unittest.TestCase):
+    def test_load_state_rewrites_old_board_names_titles_paths_and_notes(self):
+        tmp = tempfile.mkdtemp(prefix="state-rename-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        old_state = {
+            "version": 1,
+            "deploy": {
+                "board": gp.LEGACY_BOARD_TITLE,
+                "snapshot_name": LABEL,
+                "verification": {
+                    "ttl_name": "Practice_Backing.pedalboard/Practice_Backing.ttl",
+                    "bundle": "C:\\backup\\Practice_Backing.pedalboard",
+                },
+            },
+            "desktop": {
+                "board": gp.LEGACY_BOARD_TITLE,
+                "bundle": "C:\\Users\\x\\MOD Desktop\\pedalboards\\Practice_Backing.pedalboard",
+                "ttl_name": "Practice_Backing.ttl",
+                "note": {"text": gp.LEGACY_STAGE_NOTE_TEXT},
+            },
+            "rehearsal": {
+                "deploy": {
+                    "board": gp.LEGACY_BAND_BOARD_TITLE,
+                    "verification": {
+                        "ttl_name": "Rehearsal_Backin.pedalboard/Rehearsal_Backin.ttl",
+                        "bundle": gp.LEGACY_BAND_BUNDLE,
+                    },
+                    "current_before": gp.LEGACY_BOARD_BUNDLE,
+                },
+                "desktop": {
+                    "board": gp.LEGACY_BAND_BOARD_TITLE,
+                    "bundle": "C:\\Users\\x\\MOD Desktop\\pedalboards\\Rehearsal_Backing.pedalboard",
+                    "ttl_name": "Rehearsal_Backing.ttl",
+                    "note": {"text": gp.LEGACY_BAND_NOTE_TEXT},
+                },
+                "sets": {
+                    "whole": {"snapshot_name": "Whole - Rehearsal - " + LABEL},
+                },
+            },
+            "desktop_mirror": {
+                "practice": {"note": {"text": gp.LEGACY_STATE_STAGE_NOTE_TEXT}},
+                "rehearsal": {"note": {"text": gp.LEGACY_STATE_BAND_NOTE_TEXT}},
+            },
+            "backing_last": {"path": "backing/song.flac", "sha256": "abc"},
+        }
+        with open(os.path.join(tmp, "practice.json"), "w", encoding="utf-8") as fh:
+            json.dump(old_state, fh)
+        loaded = gp._load_state(tmp)
+        self.assertEqual(loaded["deploy"]["board"], gp.BOARD_TITLE)
+        self.assertEqual(loaded["deploy"]["verification"]["ttl_name"],
+                         "Stage_Backing.pedalboard/Stage_Backing.ttl")
+        self.assertEqual(loaded["deploy"]["verification"]["bundle"],
+                         "C:\\backup\\Stage_Backing.pedalboard")
+        self.assertEqual(loaded["desktop"]["board"], gp.BOARD_TITLE)
+        self.assertEqual(loaded["desktop"]["bundle"],
+                         "C:\\Users\\x\\MOD Desktop\\pedalboards\\Stage_Backing.pedalboard")
+        self.assertEqual(loaded["desktop"]["ttl_name"], "Stage_Backing.ttl")
+        self.assertEqual(loaded["desktop"]["note"]["text"], gp.STAGE_NOTE_TEXT)
+        self.assertEqual(loaded["rehearsal"]["deploy"]["board"], gp.BAND_BOARD_TITLE)
+        self.assertEqual(loaded["rehearsal"]["deploy"]["verification"]["ttl_name"],
+                         "Band_Backing.pedalboard/Band_Backing.ttl")
+        self.assertEqual(loaded["rehearsal"]["deploy"]["verification"]["bundle"],
+                         gp.BAND_BUNDLE)
+        self.assertEqual(loaded["rehearsal"]["deploy"]["current_before"], gp.BOARD_BUNDLE)
+        self.assertEqual(loaded["rehearsal"]["desktop"]["board"], gp.BAND_BOARD_TITLE)
+        self.assertEqual(
+            loaded["rehearsal"]["desktop"]["bundle"],
+            "C:\\Users\\x\\MOD Desktop\\pedalboards\\Band_Backing.pedalboard")
+        self.assertEqual(loaded["rehearsal"]["desktop"]["ttl_name"], "Band_Backing.ttl")
+        self.assertEqual(loaded["rehearsal"]["desktop"]["note"]["text"], gp.BAND_NOTE_TEXT)
+        self.assertEqual(
+            loaded["rehearsal"]["sets"]["whole"]["snapshot_name"],
+            "Whole - Rehearsal - " + LABEL)
+        self.assertEqual(loaded["desktop_mirror"]["practice"]["note"]["text"], gp.STAGE_NOTE_TEXT)
+        self.assertEqual(loaded["desktop_mirror"]["rehearsal"]["note"]["text"], gp.BAND_NOTE_TEXT)
+        self.assertEqual(loaded["backing_last"],
+                         {"path": "backing/song.flac", "sha256": "abc"})
+        gp._save_state(tmp, loaded)
+        with open(os.path.join(tmp, "practice.json"), encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved["deploy"]["board"], gp.BOARD_TITLE)
+        self.assertEqual(saved["rehearsal"]["desktop"]["note"]["text"], gp.BAND_NOTE_TEXT)
 
 
 if __name__ == "__main__":

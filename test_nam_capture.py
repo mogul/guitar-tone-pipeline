@@ -242,7 +242,7 @@ class DeployNamCheckTests(unittest.TestCase):
             "audio_path": audio_target,
             "audio_ports": {"enabled": 0.0, "volume": 100.0, "host_sync": 0.0, "loop_mode": 1.0},
             "nam_levels": {"input_level": 0.0, "output_level": 0.0},
-            "ttl_name": "Practice_Backing.ttl",
+            "ttl_name": "Stage_Backing.ttl",
             "addressings_json_keys": ["/bpm"],
         }
         patches = [

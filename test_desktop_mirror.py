@@ -68,7 +68,7 @@ def _practice_ttl():
         "@prefix doap: <http://usefulinc.com/ns/doap#> .",
         "@prefix ingen: <http://drobilla.net/ns/ingen#> .",
         "<>",
-        '    doap:name "Practice Backing" ;',
+        '    doap:name "Stage Backing" ;',
         "    ingen:block <nam> , <audiofile> ;",
         "    ingen:arc _:b1 , _:b2 , _:b3 , _:b4 , _:b5 .",
         "<nam> a ingen:Block ; lv2:prototype <%s> ." % gp.NAM_URI,
@@ -101,7 +101,7 @@ def _practice_snapshot(name, nam_path, audio_path, levels=(0.0, 0.0)):
 
 def _practice_source(root, song_dir):
     bundle = os.path.join(root, "source", gp.DESKTOP_BUNDLE_NAME)
-    _write(os.path.join(bundle, "Practice_Backing.ttl"), _practice_ttl())
+    _write(os.path.join(bundle, "Stage_Backing.ttl"), _practice_ttl())
     _write(os.path.join(bundle, "addressings.json"), json.dumps({"/bpm": []}))
     doc = {
         "current": 0,
@@ -231,7 +231,7 @@ def _rehearsal_ttl():
         "    a lv2:AudioPort .",
         "",
         "<>",
-        '    doap:name "Rehearsal Backing" ;',
+        '    doap:name "Band Backing" ;',
         "    pedal:addressings <addressings.json> ;",
         "    pedal:screenshot <screenshot.png> ;",
         "    pedal:thumbnail <thumbnail.png> ;",
@@ -264,12 +264,12 @@ def _rehearsal_ttl():
 
 def _rehearsal_source(root):
     bundle = os.path.join(root, "rehearsal_source")
-    _write(os.path.join(bundle, "Rehearsal_Backin.ttl"), _rehearsal_ttl())
+    _write(os.path.join(bundle, "Band_Backing.ttl"), _rehearsal_ttl())
     _write(os.path.join(bundle, "manifest.ttl"), (
         "@prefix ingen: <http://drobilla.net/ns/ingen#> .\n"
         "@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n"
         "@prefix pedal: <http://moddevices.com/ns/modpedal#> .\n\n"
-        "<Rehearsal_Backin.ttl> lv2:prototype ingen:GraphPrototype ;\n"
+        "<Band_Backing.ttl> lv2:prototype ingen:GraphPrototype ;\n"
         "    a lv2:Plugin , ingen:Graph , pedal:Pedalboard .\n"))
     _write(os.path.join(bundle, "screenshot.png"), b"\x89PNG screenshot", binary=True)
     _write(os.path.join(bundle, "thumbnail.png"), b"\x89PNG thumbnail", binary=True)
@@ -432,7 +432,7 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
             source_files, {gp.NAM_URI, gp.AUDIOFILE_URI}, SONG,
             self.state["rehearsal"], self.user_files, self.nam_target,
             self.state["rehearsal"]["nam_levels"])
-        ttl = out[gp.DESKTOP_REHEARSAL_TTL_NAME].decode("utf-8")
+        ttl = out[gp.DESKTOP_BAND_TTL_NAME].decode("utf-8")
         self.assertNotIn(gp.STEM_CYCLER_URI, ttl)
         self.assertNotIn(gp.ANNOUNCER_URI, ttl)
         self.assertNotIn(gp.AUDIOFILE_PLUS_URI, ttl)
@@ -472,21 +472,21 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
         whole = doc["snapshots"][names.index(WHOLE)]
         self.assertEqual(set(whole["data"]), set(("nam",) + gp.REHEARSAL_PLAYER_NAMES + ("notes",)))
         self.assertEqual(whole["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM],
-                         [gp.REHEARSAL_NOTE_TEXT, "s"])
+                         [gp.BAND_NOTE_TEXT, "s"])
         self.assertEqual(whole["data"]["notes"]["parameters"][gp.NOTES_FONT_HEIGHT_PARAM],
                          [gp.NOTES_FONT_HEIGHT, "i"])
         self.assertFalse(whole["data"]["notes"]["bypassed"])
         for snap in doc["snapshots"]:
             self.assertEqual(snap["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM][0],
-                             gp.REHEARSAL_NOTE_TEXT)
+                             gp.BAND_NOTE_TEXT)
         note_text = whole["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM][0]
-        self.assertIn("REHEARSAL BACKING", note_text)
+        self.assertIn("BAND BACKING", note_text)
         self.assertIn("drums, bass, vocals and click", note_text)
         self.assertIn("Each player: On/Off", note_text)
         self.assertIn("Section snapshots swap only the click file; stems start at 0.", note_text)
         self.assertLessEqual(len(note_text), 450)
         self.assertNotIn("tone3000", note_text.lower())
-        self.assertNotEqual(note_text, gp.PRACTICE_NOTE_TEXT)
+        self.assertNotEqual(note_text, gp.STAGE_NOTE_TEXT)
         self.assertEqual(whole["data"]["nam"]["bypassed"], False)
         self.assertEqual(whole["data"]["nam"]["ports"]["input_level"], 1.25)
         self.assertEqual(whole["data"]["nam"]["ports"]["output_level"], -0.75)
@@ -508,7 +508,7 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
     def test_adapt_prunes_available_stray_blocks_and_replaces_copied_note(self):
         polluted = os.path.join(self.tmp, "polluted_rehearsal")
         shutil.copytree(self.source, polluted)
-        ttl_path = os.path.join(polluted, "Rehearsal_Backin.ttl")
+        ttl_path = os.path.join(polluted, "Band_Backing.ttl")
         with open(ttl_path, encoding="utf-8") as fh:
             ttl = fh.read()
         ttl = ttl.replace("    ingen:block <nam> ,",
@@ -549,7 +549,7 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
             self.state["rehearsal"]["nam_levels"])
         self.assertIn("Eq10", info["removed_instances"])
         self.assertIn("notes", info["removed_instances"])
-        ttl = out[gp.DESKTOP_REHEARSAL_TTL_NAME].decode("utf-8")
+        ttl = out[gp.DESKTOP_BAND_TTL_NAME].decode("utf-8")
         self.assertEqual(gp._ttl_plugin_instances(gp._ttl_split(ttl)), {
             "nam": gp.NAM_URI,
             "drums": gp.AUDIOFILE_URI,
@@ -565,7 +565,7 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
         for snap in doc["snapshots"]:
             self.assertEqual(set(snap["data"]), set(("nam",) + gp.REHEARSAL_PLAYER_NAMES + ("notes",)))
             self.assertEqual(snap["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM],
-                             [gp.REHEARSAL_NOTE_TEXT, "s"])
+                             [gp.BAND_NOTE_TEXT, "s"])
             self.assertNotIn("tone3000", json.dumps(snap))
 
     def test_verify_rejects_unconverted_plus_ports_or_missing_connection(self):
@@ -574,7 +574,7 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
             source_files, {gp.NAM_URI, gp.AUDIOFILE_URI}, SONG,
             self.state["rehearsal"], self.user_files, self.nam_target,
             self.state["rehearsal"]["nam_levels"])
-        target = os.path.join(self.data, "pedalboards", gp.DESKTOP_REHEARSAL_BUNDLE_NAME)
+        target = os.path.join(self.data, "pedalboards", gp.DESKTOP_BAND_BUNDLE_NAME)
         gp._write_desktop_bundle(out, target)
         for entry in gp._rehearsal_set_entries(self.state["rehearsal"]):
             for role in gp.REHEARSAL_PLAYER_NAMES:
@@ -591,7 +591,7 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
             {gp.NAM_URI, gp.AUDIOFILE_URI})
         self.assertEqual(verified["snapshot_names"][-3:], [WHOLE, INTRO, VERSE])
         self.assertEqual(verified["current"], verified["song_snapshots"][WHOLE])
-        ttl_path = os.path.join(target, gp.DESKTOP_REHEARSAL_TTL_NAME)
+        ttl_path = os.path.join(target, gp.DESKTOP_BAND_TTL_NAME)
         with open(ttl_path, encoding="utf-8") as fh:
             original = fh.read()
         dropped = original.replace(
@@ -614,7 +614,7 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
             self.state["rehearsal"]["nam_levels"])
         self.assertEqual(info["converted_instances"], [])
         self.assertEqual(info["removed_instances"], ["announcer", "cycler"])
-        self.assertIn(gp.AUDIOFILE_PLUS_URI, out[gp.DESKTOP_REHEARSAL_TTL_NAME].decode("utf-8"))
+        self.assertIn(gp.AUDIOFILE_PLUS_URI, out[gp.DESKTOP_BAND_TTL_NAME].decode("utf-8"))
         doc = json.loads(out["snapshots.json"])
         whole = doc["snapshots"][doc["current"]]
         self.assertIn("seek", whole["data"]["drums"]["ports"])
@@ -624,11 +624,11 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
         self.assertEqual(record["status"], "mirrored")
         self.assertEqual(record["nam_capture"]["name"], "Marshall SLP1959 DOOKIE/CRUNCH MOD")
         self.assertEqual(record["tone_warnings"], [])
-        target = os.path.join(self.data, "pedalboards", gp.DESKTOP_REHEARSAL_BUNDLE_NAME)
+        target = os.path.join(self.data, "pedalboards", gp.DESKTOP_BAND_BUNDLE_NAME)
         self.assertTrue(os.path.isdir(target))
         self.assertEqual(record["bundle"], os.path.normpath(target))
         self.assertEqual(record["bundle_action"], "written")
-        self.assertTrue(os.path.isfile(os.path.join(target, gp.DESKTOP_REHEARSAL_TTL_NAME)))
+        self.assertTrue(os.path.isfile(os.path.join(target, gp.DESKTOP_BAND_TTL_NAME)))
         self.assertTrue(os.path.isfile(os.path.join(target, "snapshots.json")))
         self.assertFalse(record["live"]["available"])
         self.assertEqual(record["removed_instances"], ["announcer", "cycler"])
@@ -656,7 +656,7 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
         self.assertEqual(record["status"], "skipped")
         self.assertIn("install folder not found", record["reason"])
         self.assertFalse(os.path.exists(os.path.join(
-            self.data, "pedalboards", gp.DESKTOP_REHEARSAL_BUNDLE_NAME)))
+            self.data, "pedalboards", gp.DESKTOP_BAND_BUNDLE_NAME)))
         with open(os.path.join(self.song_dir, "practice.json"), encoding="utf-8") as fh:
             saved = json.load(fh)
         self.assertEqual(saved["rehearsal"]["desktop"]["status"], "skipped")
@@ -703,8 +703,8 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
         def fake_deploy(song_dir, song_title, state, entries, args, nam_path,
                         base, file_base, hostname, opener):
             return {
-                "board": gp.REHEARSAL_BOARD_TITLE,
-                "bundle": gp.REHEARSAL_BUNDLE,
+                "board": gp.BAND_BOARD_TITLE,
+                "bundle": gp.BAND_BUNDLE,
                 "snapshots": [{"name": e["snapshot_name"]} for e in entries],
                 "nam_target": gp.USER_FILES + "/" + gp.NAM_FOLDER + "/" + os.path.basename(nam_path),
                 "verification": {"snapshot_names": [e["snapshot_name"] for e in entries]},
@@ -736,10 +736,10 @@ class RehearsalDesktopMirrorTests(unittest.TestCase):
             gp.cmd_rehearsal(args)
         with open(os.path.join(self.song_dir, "practice.json"), encoding="utf-8") as fh:
             saved = json.load(fh)
-        self.assertEqual(saved["rehearsal"]["deploy"]["board"], gp.REHEARSAL_BOARD_TITLE)
+        self.assertEqual(saved["rehearsal"]["deploy"]["board"], gp.BAND_BOARD_TITLE)
         self.assertEqual(saved["rehearsal"]["desktop"]["status"], "mirrored")
-        target = os.path.join(self.data, "pedalboards", gp.DESKTOP_REHEARSAL_BUNDLE_NAME)
-        self.assertTrue(os.path.isfile(os.path.join(target, gp.DESKTOP_REHEARSAL_TTL_NAME)))
+        target = os.path.join(self.data, "pedalboards", gp.DESKTOP_BAND_BUNDLE_NAME)
+        self.assertTrue(os.path.isfile(os.path.join(target, gp.DESKTOP_BAND_TTL_NAME)))
         with open(os.path.join(target, "snapshots.json"), encoding="utf-8") as fh:
             names = [snap["name"] for snap in json.load(fh)["snapshots"]]
         self.assertEqual(names[-3:], [WHOLE, INTRO, VERSE])
@@ -749,14 +749,14 @@ class DesktopBoardLookupTests(unittest.TestCase):
     def test_finds_rehearsal_board_by_bundle_path_not_practice_title(self):
         boards = [
             {"title": gp.BOARD_TITLE, "bundle": os.path.join("C:\\data", gp.DESKTOP_BUNDLE_NAME)},
-            {"title": gp.REHEARSAL_BOARD_TITLE, "bundle": os.path.join("C:\\data", gp.DESKTOP_REHEARSAL_BUNDLE_NAME)},
+            {"title": gp.BAND_BOARD_TITLE, "bundle": os.path.join("C:\\data", gp.DESKTOP_BAND_BUNDLE_NAME)},
         ]
-        target = os.path.join("C:\\data", gp.DESKTOP_REHEARSAL_BUNDLE_NAME)
+        target = os.path.join("C:\\data", gp.DESKTOP_BAND_BUNDLE_NAME)
         board = gp._desktop_find_board(boards, target)
-        self.assertEqual(board["title"], gp.REHEARSAL_BOARD_TITLE)
+        self.assertEqual(board["title"], gp.BAND_BOARD_TITLE)
         self.assertIsNone(gp._desktop_find_board([boards[0]], target))
         practice = gp._desktop_find_board(
-            [{"title": "Practice Backing", "bundle": os.path.join("C:\\data", gp.DESKTOP_BUNDLE_NAME)}],
+            [{"title": "Stage Backing", "bundle": os.path.join("C:\\data", gp.DESKTOP_BUNDLE_NAME)}],
             os.path.join("C:\\data", gp.DESKTOP_BUNDLE_NAME))
         self.assertEqual(practice["title"], gp.BOARD_TITLE)
 
@@ -765,10 +765,10 @@ class DesktopBundleWriteTests(unittest.TestCase):
     def test_updates_loaded_bundle_folder_in_place_when_rename_is_denied(self):
         tmp = tempfile.mkdtemp(prefix="desktop-bundle-write-")
         self.addCleanup(shutil.rmtree, tmp, True)
-        target = os.path.join(tmp, "Practice_Backing.pedalboard")
+        target = os.path.join(tmp, "Stage_Backing.pedalboard")
         os.makedirs(target)
         _write(os.path.join(target, "old.txt"), "old")
-        _write(os.path.join(target, "Practice_Backing.ttl"), "old ttl")
+        _write(os.path.join(target, "Stage_Backing.ttl"), "old ttl")
         real_replace = os.replace
 
         def fake_replace(src, dst):
@@ -778,15 +778,15 @@ class DesktopBundleWriteTests(unittest.TestCase):
 
         with mock.patch.object(gp.os, "replace", side_effect=fake_replace):
             gp._write_desktop_bundle({
-                "Practice_Backing.ttl": b"new ttl",
+                "Stage_Backing.ttl": b"new ttl",
                 "snapshots.json": b"{\"snapshots\": []}",
             }, target)
-        self.assertEqual(sorted(os.listdir(target)), ["Practice_Backing.ttl", "snapshots.json"])
-        with open(os.path.join(target, "Practice_Backing.ttl"), encoding="utf-8") as fh:
+        self.assertEqual(sorted(os.listdir(target)), ["Stage_Backing.ttl", "snapshots.json"])
+        with open(os.path.join(target, "Stage_Backing.ttl"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "new ttl")
         with open(os.path.join(target, "snapshots.json"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "{\"snapshots\": []}")
-        leftovers = [name for name in os.listdir(tmp) if name != "Practice_Backing.pedalboard"]
+        leftovers = [name for name in os.listdir(tmp) if name != "Stage_Backing.pedalboard"]
         self.assertEqual(leftovers, [])
 
 
@@ -823,15 +823,15 @@ class PracticeDesktopMirrorTests(unittest.TestCase):
         for snap in doc["snapshots"]:
             self.assertEqual(set(snap["data"]), {"nam", "audiofile", "notes"})
             self.assertEqual(snap["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM],
-                             [gp.PRACTICE_NOTE_TEXT, "s"])
+                             [gp.STAGE_NOTE_TEXT, "s"])
         note_text = doc["snapshots"][0]["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM][0]
-        self.assertIn("PRACTICE BACKING", note_text)
+        self.assertIn("STAGE BACKING", note_text)
         self.assertIn("Audio File: pick the track under Tracks", note_text)
         self.assertIn("Snapshots pick the song.", note_text)
         self.assertLessEqual(len(note_text), 450)
         self.assertNotIn("tone3000", note_text.lower())
-        self.assertNotEqual(note_text, gp.REHEARSAL_NOTE_TEXT)
-        with open(os.path.join(bundle, "Practice_Backing.ttl"), encoding="utf-8") as fh:
+        self.assertNotEqual(note_text, gp.BAND_NOTE_TEXT)
+        with open(os.path.join(bundle, "Stage_Backing.ttl"), encoding="utf-8") as fh:
             ttl = fh.read()
         self.assertEqual(gp._ttl_plugin_instances(gp._ttl_split(ttl)), {
             "nam": gp.NAM_URI, "audiofile": gp.AUDIOFILE_URI, "notes": gp.NOTES_URI})
@@ -848,7 +848,7 @@ class PracticeDesktopMirrorTests(unittest.TestCase):
         self.assertEqual(saved["desktop"]["snapshot_index"], 1)
         self.assertEqual(saved["desktop"]["removed_instances"], [])
         self.assertEqual(saved["desktop"]["blocks"], ["nam", "audiofile", "notes"])
-        self.assertEqual(saved["desktop"]["note"]["text"], gp.PRACTICE_NOTE_TEXT)
+        self.assertEqual(saved["desktop"]["note"]["text"], gp.STAGE_NOTE_TEXT)
         self.assertEqual(saved["desktop"]["nam_capture"]["name"], "Marshall SLP1959 DOOKIE/CRUNCH MOD")
         self.assertFalse(saved["desktop"]["nam_capture"]["near_linear"])
         self.assertEqual(saved["desktop"]["tone_warnings"], [])
@@ -859,7 +859,7 @@ class PracticeDesktopMirrorTests(unittest.TestCase):
         polluted = os.path.join(self.tmp, "polluted-practice")
         shutil.copytree(self.source, polluted)
         bundle_src = os.path.join(polluted, gp.DESKTOP_BUNDLE_NAME)
-        ttl_path = os.path.join(bundle_src, "Practice_Backing.ttl")
+        ttl_path = os.path.join(bundle_src, "Stage_Backing.ttl")
         with open(ttl_path, encoding="utf-8") as fh:
             ttl = fh.read()
         ttl = ttl.replace(
@@ -899,7 +899,7 @@ class PracticeDesktopMirrorTests(unittest.TestCase):
         record = gp._mirror_practice_to_desktop(args, self.song_dir, SONG, self.state)
         self.assertEqual(record["status"], "mirrored")
         bundle = os.path.join(self.data, "pedalboards", gp.DESKTOP_BUNDLE_NAME)
-        with open(os.path.join(bundle, "Practice_Backing.ttl"), encoding="utf-8") as fh:
+        with open(os.path.join(bundle, "Stage_Backing.ttl"), encoding="utf-8") as fh:
             staged_ttl = fh.read()
         self.assertEqual(gp._ttl_plugin_instances(gp._ttl_split(staged_ttl)), {
             "nam": gp.NAM_URI, "audiofile": gp.AUDIOFILE_URI, "notes": gp.NOTES_URI})
@@ -917,7 +917,7 @@ class PracticeDesktopMirrorTests(unittest.TestCase):
         for snap in staged_doc["snapshots"]:
             self.assertEqual(set(snap["data"]), {"nam", "audiofile", "notes"})
             self.assertEqual(snap["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM],
-                             [gp.PRACTICE_NOTE_TEXT, "s"])
+                             [gp.STAGE_NOTE_TEXT, "s"])
             self.assertNotIn("tone3000", json.dumps(snap))
         with open(os.path.join(bundle, "addressings.json"), encoding="utf-8") as fh:
             self.assertEqual(sorted(json.load(fh)), ["/bpm"])
@@ -925,7 +925,37 @@ class PracticeDesktopMirrorTests(unittest.TestCase):
             saved = json.load(fh)
         self.assertIn("Eq10", saved["desktop"]["removed_instances"])
         self.assertIn("notes", saved["desktop"]["removed_instances"])
-        self.assertEqual(saved["desktop"]["note"]["text"], gp.PRACTICE_NOTE_TEXT)
+        self.assertEqual(saved["desktop"]["note"]["text"], gp.STAGE_NOTE_TEXT)
+
+    def test_practice_mirror_accepts_legacy_bundle_source_and_writes_new_ttl(self):
+        legacy_root = os.path.join(self.tmp, "legacy-source")
+        legacy_bundle = os.path.join(
+            legacy_root, "data", ".pedalboards", gp.LEGACY_DESKTOP_BUNDLE_NAME)
+        shutil.copytree(self.source, legacy_root)
+        src_bundle = os.path.join(legacy_root, gp.DESKTOP_BUNDLE_NAME)
+        os.makedirs(os.path.dirname(legacy_bundle), exist_ok=True)
+        os.rename(src_bundle, legacy_bundle)
+        old_ttl_path = os.path.join(legacy_bundle, "Stage_Backing.ttl")
+        with open(old_ttl_path, encoding="utf-8") as fh:
+            old_ttl = fh.read()
+        with open(old_ttl_path, "w", encoding="utf-8") as fh:
+            fh.write(old_ttl.replace(
+                'doap:name "Stage Backing"', 'doap:name "Practice Backing"'))
+        os.rename(old_ttl_path, os.path.join(legacy_bundle, "Practice_Backing.ttl"))
+        args = copy.copy(self.args)
+        args.bundle_source = legacy_root
+        record = gp._mirror_practice_to_desktop(args, self.song_dir, SONG, self.state)
+        self.assertEqual(record["status"], "mirrored")
+        target = os.path.join(self.data, "pedalboards", gp.DESKTOP_BUNDLE_NAME)
+        self.assertTrue(os.path.isfile(os.path.join(target, gp.DESKTOP_STAGE_TTL_NAME)))
+        self.assertFalse(os.path.exists(os.path.join(target, gp.LEGACY_DESKTOP_TTL_NAME)))
+        with open(os.path.join(target, gp.DESKTOP_STAGE_TTL_NAME), encoding="utf-8") as fh:
+            new_ttl = fh.read()
+        self.assertIn('doap:name "Stage Backing"', new_ttl)
+        self.assertNotIn("Practice Backing", new_ttl)
+        with open(os.path.join(target, "manifest.ttl"), encoding="utf-8") as fh:
+            manifest = fh.read()
+        self.assertIn("<%s>" % gp.DESKTOP_STAGE_TTL_NAME, manifest)
 
     def test_practice_mirror_skips_when_desktop_unavailable(self):
         self.args.mod_desktop_dir = os.path.join(self.tmp, "no-desktop")
@@ -997,7 +1027,7 @@ class PracticeDesktopMirrorTests(unittest.TestCase):
                 "snapshot_index": 1, "nam_path": nam_target, "audio_path": audio_target,
                 "audio_ports": {"enabled": 0.0, "volume": 100.0, "host_sync": 0.0, "loop_mode": 1.0},
                 "nam_levels": {"input_level": 1.5, "output_level": -0.5},
-                "ttl_name": "Practice_Backing.ttl", "addressings_json_keys": ["/bpm"]}),
+                "ttl_name": "Stage_Backing.ttl", "addressings_json_keys": ["/bpm"]}),
             mock.patch.object(gp, "_run_fresh_backup", return_value={
                 "dir": os.path.join(self.tmp, "backup"), "boards": 1, "archive_sha256": "abc"}),
         ]
@@ -1015,6 +1045,146 @@ class PracticeDesktopMirrorTests(unittest.TestCase):
             doc = json.load(fh)
         self.assertEqual([snap["name"] for snap in doc["snapshots"]], ["AYGGMW", "WICA"])
         self.assertEqual(doc["current"], 1)
+
+
+class BoardRenameMigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="desktop-board-rename-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.pedalboards = os.path.join(self.tmp, "pedalboards")
+        os.makedirs(self.pedalboards)
+
+    def _old_practice_bundle(self):
+        target = os.path.join(self.pedalboards, gp.LEGACY_DESKTOP_BUNDLE_NAME)
+        _write(os.path.join(target, "Practice_Backing.ttl"),
+               _practice_ttl().replace('doap:name "Stage Backing"', 'doap:name "Practice Backing"'))
+        _write(os.path.join(target, "manifest.ttl"),
+               gp._desktop_manifest_text(gp.LEGACY_DESKTOP_TTL_NAME))
+        _write(os.path.join(target, "screens", "keep.png"), b"png", binary=True)
+        _write(os.path.join(target, "snapshots.json"), json.dumps({
+            "current": 1,
+            "snapshots": [
+                _practice_snapshot("AYGGMW", "old.nam", "old.flac"),
+                _practice_snapshot("WICA", "old2.nam", "old2.flac"),
+            ],
+        }, indent=2))
+        _write(os.path.join(target, "addressings.json"), '{"/bpm": []}\n')
+        return target
+
+    def _old_rehearsal_bundle(self):
+        target = os.path.join(self.pedalboards, gp.LEGACY_DESKTOP_BAND_BUNDLE_NAME)
+        _write(os.path.join(target, "Rehearsal_Backin.ttl"),
+               _rehearsal_ttl().replace('doap:name "Band Backing"', 'doap:name "Rehearsal Backing"'))
+        _write(os.path.join(target, "Rehearsal_Backing.ttl"),
+               _rehearsal_ttl().replace('doap:name "Band Backing"', 'doap:name "Rehearsal Backing"')
+               + "\n# stale duplicate main TTL\n")
+        _write(os.path.join(target, "manifest.ttl"),
+               gp._desktop_manifest_text("Rehearsal_Backin.ttl"))
+        _write(os.path.join(target, "snapshots.json"), json.dumps({
+            "current": 0,
+            "snapshots": [
+                {"name": WHOLE, "data": {"nam": {}}},
+                {"name": INTRO, "data": {"nam": {}}},
+            ],
+        }, indent=2))
+        _write(os.path.join(target, "addressings.json"), '{"/bpm": []}\n')
+        return target
+
+    def test_migrates_practice_desktop_board_preserving_snapshots(self):
+        old_dir = self._old_practice_bundle()
+        with open(os.path.join(old_dir, "addressings.json"), "rb") as fh:
+            before_addr = fh.read()
+        result = gp._migrate_desktop_board_dir(
+            self.pedalboards, gp.LEGACY_DESKTOP_BUNDLE_NAME, gp.DESKTOP_BUNDLE_NAME,
+            gp.BOARD_TITLE, gp.STAGE_NOTE_TEXT, gp.LEGACY_BOARD_TITLE)
+        new_dir = os.path.join(self.pedalboards, gp.DESKTOP_BUNDLE_NAME)
+        self.assertEqual(result["status"], "migrated")
+        self.assertEqual(result["ttl_name"], gp.DESKTOP_STAGE_TTL_NAME)
+        self.assertEqual(result["snapshot_names"], ["AYGGMW", "WICA"])
+        self.assertEqual(result["current"], 1)
+        self.assertFalse(os.path.exists(old_dir))
+        self.assertTrue(os.path.isfile(os.path.join(new_dir, gp.DESKTOP_STAGE_TTL_NAME)))
+        self.assertFalse(os.path.exists(os.path.join(new_dir, "Practice_Backing.ttl")))
+        with open(os.path.join(new_dir, "addressings.json"), "rb") as fh:
+            self.assertEqual(fh.read(), before_addr)
+        with open(os.path.join(new_dir, "manifest.ttl"), encoding="utf-8") as fh:
+            manifest = fh.read()
+        self.assertIn("<%s>" % gp.DESKTOP_STAGE_TTL_NAME, manifest)
+        self.assertNotIn("Practice_Backing.ttl", manifest)
+        with open(os.path.join(new_dir, gp.DESKTOP_STAGE_TTL_NAME), encoding="utf-8") as fh:
+            ttl = fh.read()
+        self.assertIn('doap:name "Stage Backing"', ttl)
+        self.assertTrue(os.path.isfile(os.path.join(new_dir, "screens", "keep.png")))
+        with open(os.path.join(new_dir, "snapshots.json"), encoding="utf-8") as fh:
+            doc = json.load(fh)
+        self.assertEqual([s["name"] for s in doc["snapshots"]], ["AYGGMW", "WICA"])
+        for snap in doc["snapshots"]:
+            self.assertEqual(snap["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM][0],
+                             gp.STAGE_NOTE_TEXT)
+
+    def test_migrates_rehearsal_desktop_board_with_stale_old_ttl(self):
+        old_dir = self._old_rehearsal_bundle()
+        result = gp._migrate_desktop_board_dir(
+            self.pedalboards, gp.LEGACY_DESKTOP_BAND_BUNDLE_NAME, gp.DESKTOP_BAND_BUNDLE_NAME,
+            gp.BAND_BOARD_TITLE, gp.BAND_NOTE_TEXT, gp.LEGACY_BAND_BOARD_TITLE)
+        new_dir = os.path.join(self.pedalboards, gp.DESKTOP_BAND_BUNDLE_NAME)
+        self.assertEqual(result["snapshot_names"], [WHOLE, INTRO])
+        self.assertEqual(result["current"], 0)
+        self.assertFalse(os.path.exists(old_dir))
+        self.assertTrue(os.path.isfile(os.path.join(new_dir, gp.DESKTOP_BAND_TTL_NAME)))
+        self.assertFalse(os.path.exists(os.path.join(new_dir, "Rehearsal_Backin.ttl")))
+        self.assertFalse(os.path.exists(os.path.join(new_dir, "Rehearsal_Backing.ttl")))
+        with open(os.path.join(new_dir, gp.DESKTOP_BAND_TTL_NAME), encoding="utf-8") as fh:
+            migrated_ttl = fh.read()
+        self.assertIn('doap:name "Band Backing"', migrated_ttl)
+        self.assertNotIn("stale duplicate", migrated_ttl)
+        with open(os.path.join(new_dir, "manifest.ttl"), encoding="utf-8") as fh:
+            manifest = fh.read()
+        self.assertIn("<%s>" % gp.DESKTOP_BAND_TTL_NAME, manifest)
+        self.assertNotIn("Rehearsal_Backin.ttl", manifest)
+        with open(os.path.join(new_dir, "snapshots.json"), encoding="utf-8") as fh:
+            doc = json.load(fh)
+        self.assertEqual([s["name"] for s in doc["snapshots"]], [WHOLE, INTRO])
+        for snap in doc["snapshots"]:
+            self.assertEqual(snap["data"]["notes"]["parameters"][gp.NOTES_TEXT_PARAM][0],
+                             gp.BAND_NOTE_TEXT)
+
+    def test_legacy_named_source_adapts_to_new_practice_title_and_note(self):
+        backup = os.path.join(self.tmp, "backup")
+        legacy_dir = os.path.join(backup, "data", ".pedalboards", gp.LEGACY_DESKTOP_BUNDLE_NAME)
+        _write(os.path.join(legacy_dir, "Practice_Backing.ttl"),
+               _practice_ttl().replace('doap:name "Stage Backing"', 'doap:name "Practice Backing"'))
+        _write(os.path.join(legacy_dir, "snapshots.json"),
+               json.dumps({"current": 0, "snapshots": [{"name": "WICA", "data": {}}]}))
+        _write(os.path.join(legacy_dir, "addressings.json"), "{}")
+        args = type("Args", (), {"bundle_source": backup})()
+        src, found = gp._load_desktop_bundle_source(args, os.path.join(self.tmp, "work"))
+        self.assertEqual(src, backup)
+        self.assertEqual(os.path.basename(found), gp.LEGACY_DESKTOP_BUNDLE_NAME)
+        main_name, ttl_text = gp._desktop_practice_ttl(gp._read_bundle_tree(found))
+        self.assertEqual(main_name, "Practice_Backing.ttl")
+        rewritten, info = gp._desktop_clean_practice_ttl(ttl_text)
+        self.assertIn('doap:name "Stage Backing"', rewritten)
+        self.assertNotIn("Practice Backing", rewritten)
+        self.assertIn("STAGE BACKING", info["note"]["text"])
+        self.assertEqual(info["note"]["text"], gp.STAGE_NOTE_TEXT)
+
+    def test_fetch_pistomp_bundle_falls_back_to_legacy_bundle_path(self):
+        calls = []
+
+        def fake_request(opener, method, url, data=None, headers=None, timeout=60):
+            calls.append(url)
+            if "Stage_Backing" in url:
+                return 404, {}, b""
+            return 200, {}, b"archive-bytes"
+
+        with mock.patch.object(gp, "_request", side_effect=fake_request):
+            url, data = gp._fetch_pistomp_bundle(
+                "http://pistomp.invalid",
+                (gp.BOARD_BUNDLE, gp.LEGACY_BOARD_BUNDLE), None, 30)
+        self.assertEqual(data, b"archive-bytes")
+        self.assertIn("Practice_Backing.pedalboard", url)
+        self.assertEqual(len(calls), 2)
 
 
 if __name__ == "__main__":

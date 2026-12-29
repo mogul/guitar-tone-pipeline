@@ -130,5 +130,5 @@ IMAGE=localhost/carla-cross:bookworm ./build-aarch64.sh
 ```
 
 The helper's rehearsal stage installs this bundle on the Pi-Stomp (through
-`_ensure_stem_cycler_installed`) and wires the Rehearsal Backing board; the
+`_ensure_stem_cycler_installed`) and wires the Band Backing board; the
 board installation is updated in its own later change.

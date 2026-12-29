@@ -70,8 +70,8 @@
     "file": "Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam"
   },
   "deploy": {
-    "board": "Practice Backing",
-    "bundle": "/home/pistomp/data/.pedalboards/Practice_Backing.pedalboard",
+    "board": "Stage Backing",
+    "bundle": "/home/pistomp/data/.pedalboards/Stage_Backing.pedalboard",
     "snapshot_name": "Lenny Kravitz - Are You Gonna Go My Way",
     "snapshot_index": 1,
     "nam_file": "Lenny Kravitz - Are You Gonna Go My Way (Tone3000 72212 598076).nam",
@@ -125,12 +125,12 @@
         "port": "audiofile/enabled",
         "channel": 13,
         "controller": 63,
-        "saved_in": "Practice_Backing.ttl"
+        "saved_in": "Stage_Backing.ttl"
       },
       "addressings_json_keys": [
         "/bpm"
       ],
-      "ttl_name": "Practice_Backing.pedalboard/Practice_Backing.ttl"
+      "ttl_name": "Stage_Backing.pedalboard/Stage_Backing.ttl"
     },
     "backup": {
       "dir": "C:\\Users\\bmogi\\Music\\GuitarPipeline\\backups\\pistomp-20261223-085737",
@@ -145,9 +145,9 @@
     "updated_utc": "2026-12-23T08:59:46Z"
   },
   "desktop": {
-    "board": "Practice Backing",
-    "bundle": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\pedalboards\\Practice_Backing.pedalboard",
-    "bundle_source": "http://pistomp.local/pedalboard/pack_bundle/?bundlepath=/home/pistomp/data/.pedalboards/Practice_Backing.pedalboard",
+    "board": "Stage Backing",
+    "bundle": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\pedalboards\\Stage_Backing.pedalboard",
+    "bundle_source": "http://pistomp.local/pedalboard/pack_bundle/?bundlepath=/home/pistomp/data/.pedalboards/Stage_Backing.pedalboard",
     "bundle_sha256": "0c77a9597f89814502b7e4f4bf2e3e1830e8fe0b80b5d2806be1aa22cc6e52be",
     "user_files": {
       "dir": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\user-files",
@@ -186,9 +186,9 @@
       "minor_version": 2
     },
     "verification": {
-      "bundle": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\pedalboards\\Practice_Backing.pedalboard",
-      "title": "Practice Backing",
-      "ttl_name": "Practice_Backing.ttl",
+      "bundle": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\pedalboards\\Stage_Backing.pedalboard",
+      "title": "Stage Backing",
+      "ttl_name": "Stage_Backing.ttl",
       "snapshot_index": 1,
       "snapshot_name": "Lenny Kravitz - Are You Gonna Go My Way",
       "snapshot_names": [
@@ -227,9 +227,9 @@
     "live": {
       "available": true,
       "url": "http://127.0.0.1:18181",
-      "board_title": "Practice Backing",
+      "board_title": "Stage Backing",
       "board_broken": false,
-      "board_bundle": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\pedalboards\\Practice_Backing.pedalboard\\",
+      "board_bundle": "C:\\Users\\bmogi\\OneDrive\\Documents\\MOD Desktop\\pedalboards\\Stage_Backing.pedalboard\\",
       "snapshot_index": 1,
       "snapshot_name": "Lenny Kravitz - Are You Gonna Go My Way",
       "snapshot_load": true,

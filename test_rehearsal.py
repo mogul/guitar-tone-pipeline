@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host tests for the Rehearsal Backing assembly helpers and export guards.
+"""Host tests for the Band Backing assembly helpers and export guards.
 
 The stem export uses the real StemDeck API in the live run; these tests use
 real ffmpeg/ffprobe audio fixtures and a real recorded beat grid from the
@@ -401,7 +401,7 @@ class AssemblyTests(unittest.TestCase):
         self.assertIn("section:Bridge", state["rehearsal"]["sets"])
 
     def test_rehearsal_names_use_rehearsing_wording_and_song_abbreviation(self):
-        self.assertEqual(gp.REHEARSAL_BOARD_TITLE, "Rehearsal Backing")
+        self.assertEqual(gp.BAND_BOARD_TITLE, "Band Backing")
         self.assertEqual(gp._rehearsal_snapshot_name(SONG_TITLE),
                          "Whole - Rehearsal - " + SONG_LABEL)
         self.assertEqual(gp._rehearsal_snapshot_name(SONG_TITLE, "Chorus x6"),
@@ -1032,7 +1032,7 @@ def _fallback_bundle_bytes(title="Whole - Rehearsal - Test Song", cv_mode="bypas
         item["addrs"].append({"instance": instance.replace("/graph/", "", 1), "port": port,
                               "minimum": minimum, "maximum": maximum, "operational_mode": "="})
     ttl_lines = [
-        '<Rehearsal_Backing.pedalboard> a ingen:Pedalboard; doap:name "Rehearsal Backing" .',
+        '<Band_Backing.pedalboard> a ingen:Pedalboard; doap:name "Band Backing" .',
         '<nam> lv2:prototype <%s> .' % gp.NAM_URI,
         '<cycler> lv2:prototype <%s> .' % gp.STEM_CYCLER_URI,
     ]
@@ -1060,9 +1060,9 @@ def _fallback_bundle_bytes(title="Whole - Rehearsal - Test Song", cv_mode="bypas
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode="w:gz") as tf:
         for rel, payload in (
-            ("Rehearsal_Backing.pedalboard/snapshots.json", json.dumps(snapshots).encode("utf-8")),
-            ("Rehearsal_Backing.pedalboard/addressings.json", json.dumps(addresses).encode("utf-8")),
-            ("Rehearsal_Backing.pedalboard/Rehearsal_Backing.ttl", ttl),
+            ("Band_Backing.pedalboard/snapshots.json", json.dumps(snapshots).encode("utf-8")),
+            ("Band_Backing.pedalboard/addressings.json", json.dumps(addresses).encode("utf-8")),
+            ("Band_Backing.pedalboard/Band_Backing.ttl", ttl),
         ):
             info = tarfile.TarInfo(rel)
             info.size = len(payload)
@@ -1087,13 +1087,13 @@ class CvFallbackVerifyTests(unittest.TestCase):
         payload, entry, nam_target, levels = _fallback_bundle_bytes(cv_mode="bypass", bypassed=True)
         opener = _PackBundleOpener(payload)
         verified = gp._verify_rehearsal_bundle(
-            "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+            "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
             [entry], nam_target, levels, opener, cv_mode="bypass")
         self.assertEqual(verified["cv_mode"], "bypass")
         self.assertIn("/cv/graph/cycler/run", verified["cycler_cv_maps"])
         with self.assertRaises(gp.PipelineError) as ctx:
             gp._verify_rehearsal_bundle(
-                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
                 [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertIn("bypassed is True, expected False", str(ctx.exception))
 
@@ -1101,7 +1101,7 @@ class CvFallbackVerifyTests(unittest.TestCase):
         payload, entry, nam_target, levels = _fallback_bundle_bytes(
             cv_mode="enabled", bypassed=False)
         verified = gp._verify_rehearsal_bundle(
-            "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+            "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
             [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertEqual(verified["cv_mode"], "enabled")
 
@@ -1110,7 +1110,7 @@ class CvFallbackVerifyTests(unittest.TestCase):
             cv_mode="enabled", bypassed=False,
             leading_snapshots=[{"name": "Whole - Rehearsal - First Song", "data": {}}])
         verified = gp._verify_rehearsal_bundle(
-            "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+            "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
             [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertEqual(verified["snapshot_names"][0], "Whole - Rehearsal - First Song")
         self.assertIn(entry["snapshot_name"], verified["snapshots"])
@@ -1122,7 +1122,7 @@ class CvFallbackVerifyTests(unittest.TestCase):
         entry["song"] = SONG_TITLE
         with self.assertRaises(gp.PipelineError) as ctx:
             gp._verify_rehearsal_bundle(
-                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
                 [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertIn("old-format snapshot", str(ctx.exception))
         self.assertIn("Lenny Kravitz - Are You Gonna Go My Way", str(ctx.exception))
@@ -1131,7 +1131,7 @@ class CvFallbackVerifyTests(unittest.TestCase):
         payload, entry, nam_target, levels = _fallback_bundle_bytes(cv_mode="enabled", bypassed=False, seek=0.0)
         with self.assertRaises(gp.PipelineError) as ctx:
             gp._verify_rehearsal_bundle(
-                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
                 [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertIn("seek is 0.0, expected 100.0", str(ctx.exception))
 
@@ -1140,7 +1140,7 @@ class CvFallbackVerifyTests(unittest.TestCase):
         entry["pre_roll_seconds"] = 0.5
         with self.assertRaises(gp.PipelineError) as ctx:
             gp._verify_rehearsal_bundle(
-                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
                 [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertIn("cycler pre_roll is 0.25, expected 0.5", str(ctx.exception))
 
@@ -1149,7 +1149,7 @@ class CvFallbackVerifyTests(unittest.TestCase):
         entry["snapshot_token"] = 2
         with self.assertRaises(gp.PipelineError) as ctx:
             gp._verify_rehearsal_bundle(
-                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
                 [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertIn("cycler snapshot is 1.0, expected 2", str(ctx.exception))
 
@@ -1158,7 +1158,7 @@ class CvFallbackVerifyTests(unittest.TestCase):
             cv_mode="enabled", bypassed=False, flips={"flip_drums": 0.0})
         with self.assertRaises(gp.PipelineError) as ctx:
             gp._verify_rehearsal_bundle(
-                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
                 [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertIn("cycler flip_drums is 0.0, expected 0.5", str(ctx.exception))
 
@@ -1167,7 +1167,7 @@ class CvFallbackVerifyTests(unittest.TestCase):
             cv_mode="enabled", bypassed=False, ttl_flips={"flip_bass": 0.0})
         with self.assertRaises(gp.PipelineError) as ctx:
             gp._verify_rehearsal_bundle(
-                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
                 [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertIn("TTL cycler/flip_bass is '0.000000', expected 0.5", str(ctx.exception))
 
@@ -1769,13 +1769,13 @@ class AnnouncerVerifyTests(unittest.TestCase):
     def _verify(self, payload, cv_mode="enabled"):
         _data, entry, nam_target, levels = _fallback_bundle_bytes(cv_mode=cv_mode, bypassed=cv_mode != "enabled")
         return gp._verify_rehearsal_bundle(
-            "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+            "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
             [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode=cv_mode)
 
     def test_verify_requires_announcer_plugin_data_and_wiring(self):
         payload, entry, nam_target, levels = _fallback_bundle_bytes(cv_mode="enabled", bypassed=False)
         verified = gp._verify_rehearsal_bundle(
-            "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+            "http://pistomp.invalid", "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
             [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
         self.assertIn("announcer/out_l -> playback_1", verified["connections"])
         self.assertIn("announcer/out_r -> playback_2", verified["connections"])
@@ -1793,7 +1793,7 @@ class AnnouncerVerifyTests(unittest.TestCase):
             with self.assertRaises(gp.PipelineError) as ctx:
                 gp._verify_rehearsal_bundle(
                     "http://pistomp.invalid",
-                    "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                    "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
                     [entry], nam_target, levels, _PackBundleOpener(payload), cv_mode="enabled")
             self.assertIn(expected, str(ctx.exception))
 
@@ -1817,7 +1817,7 @@ class AnnouncerVerifyTests(unittest.TestCase):
         with self.assertRaises(gp.PipelineError) as ctx:
             gp._verify_rehearsal_bundle(
                 "http://pistomp.invalid",
-                "/home/pistomp/data/.pedalboards/Rehearsal_Backing.pedalboard",
+                "/home/pistomp/data/.pedalboards/Band_Backing.pedalboard",
                 [entry], nam_target, levels, _PackBundleOpener(out.getvalue()), cv_mode="enabled")
         self.assertIn("/cv/graph/cycler/run lacks mapping", str(ctx.exception))
 

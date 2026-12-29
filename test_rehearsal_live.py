@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live Pi-Stomp checks for the Rehearsal Backing board.
+"""Live Pi-Stomp checks for the Band Backing board.
 
 Run after `guitar_pipeline.py rehearsal` has deployed the board. The script
 reads the saved board, snapshots and practice.json record, injects footswitch B
@@ -286,11 +286,11 @@ def _ensure_board(base, opener, deploy, load=True):
     status, _, cur = gp._request(opener, "GET", base + "/pedalboard/current", timeout=20)
     current_before = cur.decode("utf-8", "replace").strip() if status == 200 else ""
     boards = gp._json_request(opener, "GET", base + "/pedalboard/list", timeout=30)
-    board = next((b for b in boards if b.get("title") == gp.REHEARSAL_BOARD_TITLE), None)
+    board = next((b for b in boards if b.get("title") == gp.BAND_BOARD_TITLE), None)
     if not board:
-        raise AssertionError("Rehearsal Backing board is not listed on the Pi-Stomp")
+        raise AssertionError("Band Backing board is not listed on the Pi-Stomp")
     if board.get("broken"):
-        raise AssertionError("Rehearsal Backing board is marked broken")
+        raise AssertionError("Band Backing board is marked broken")
     bundle = board.get("bundle")
     if deploy.get("bundle") and os.path.basename(deploy["bundle"]) != os.path.basename(bundle or ""):
         raise AssertionError("listed board bundle %r does not match practice.json %r" % (bundle, deploy["bundle"]))
@@ -364,9 +364,9 @@ def check_board(base, opener, state, expect_after_rollback=False):
     if not deploy:
         raise AssertionError("practice.json has no rehearsal deploy record")
     boards = gp._json_request(opener, "GET", base + "/pedalboard/list", timeout=30)
-    board = next((b for b in boards if b.get("title") == gp.REHEARSAL_BOARD_TITLE), None)
+    board = next((b for b in boards if b.get("title") == gp.BAND_BOARD_TITLE), None)
     if not board or board.get("broken"):
-        raise AssertionError("Rehearsal Backing board missing or broken: %r" % (board,))
+        raise AssertionError("Band Backing board missing or broken: %r" % (board,))
     bundle = board["bundle"]
     if os.path.basename(deploy.get("bundle", "")) != os.path.basename(bundle):
         raise AssertionError("board bundle %r differs from practice.json %r" % (bundle, deploy.get("bundle")))
@@ -1217,9 +1217,9 @@ def reboot_persist(base, opener, state, host, cv_mode="enabled", timeout=240.0):
     if not str(effects["stem-announcer"].get("version") or "").startswith("1.0"):
         raise AssertionError("Stem Announcer version after reboot is %r, expected 1.0" % (
             effects["stem-announcer"].get("version"),))
-    board = next((b for b in boards if b.get("title") == gp.REHEARSAL_BOARD_TITLE), None)
+    board = next((b for b in boards if b.get("title") == gp.BAND_BOARD_TITLE), None)
     if not board or board.get("broken"):
-        raise AssertionError("Rehearsal Backing board missing or broken after reboot: %r" % (board,))
+        raise AssertionError("Band Backing board missing or broken after reboot: %r" % (board,))
     bundle = board.get("bundle")
     if deploy.get("bundle") and os.path.basename(deploy["bundle"]) != os.path.basename(bundle or ""):
         raise AssertionError("board bundle after reboot %r differs from practice.json %r" % (bundle, deploy.get("bundle")))
@@ -1429,7 +1429,7 @@ def cpu_load_stream(base, opener, state, host, seconds=12.0, cv_mode="enabled"):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Live Rehearsal Backing checks")
+    parser = argparse.ArgumentParser(description="Live Band Backing checks")
     parser.add_argument("--song", default="Lenny Kravitz - Are You Gonna Go My Way")
     parser.add_argument("--songs-dir", default=os.path.join(os.path.expanduser("~"), "Music", "GuitarPipeline", "Songs"))
     parser.add_argument("--pistomp", default=gp.PISTOMP_URL)
